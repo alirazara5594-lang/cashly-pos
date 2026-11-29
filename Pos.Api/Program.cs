@@ -1682,6 +1682,7 @@ using (var scope = app.Services.CreateScope())
         ("Branch host enrollment", EnsureHostEnrollmentSchemaAsync),
         ("Terminal cash drawers", EnsureCashDrawerSchemaAsync),
         ("Rider cash handovers", EnsureRiderCashSchemaAsync),
+        ("Outlet return and stock reconciliation", EnsureOutletReconciliationSchemaAsync),
         ("Partial purchase receipts", EnsurePurchaseReceiptSchemaAsync),
         ("Demo videos", EnsureDemoVideosSchemaAsync),
         ("AI photos", EnsureAiPhotosSchemaAsync),
@@ -2041,6 +2042,7 @@ static Task EnsureHostEnrollmentSchemaAsync(AppDbContext db) => db.Database.Exec
 
 static Task EnsureCashDrawerSchemaAsync(AppDbContext db) => db.Database.ExecuteSqlRawAsync(@"
     ALTER TABLE ""CashShifts"" ADD COLUMN IF NOT EXISTS ""TerminalId"" uuid;
+    ALTER TABLE ""CashShifts"" ADD COLUMN IF NOT EXISTS ""ClosingUpdatedAt"" timestamp with time zone;
     ALTER TABLE ""Orders"" ADD COLUMN IF NOT EXISTS ""CashShiftId"" uuid;
     ALTER TABLE ""Orders"" ADD COLUMN IF NOT EXISTS ""PaidAt"" timestamp with time zone;
     ALTER TABLE ""Orders"" ADD COLUMN IF NOT EXISTS ""JournalPending"" boolean NOT NULL DEFAULT false;
@@ -2069,6 +2071,16 @@ static Task EnsureRiderCashSchemaAsync(AppDbContext db) => db.Database.ExecuteSq
     WHERE o."Status" = 5 AND o."OrderType" IN (3, 4) AND o."PaymentMethod" = 1
         AND o."IsPaid" AND o."PaidAt" IS NULL AND o."AmountPaidPKR" = 0 AND o."TotalPKR" > 0
         AND o."AssignedRiderId" IS NOT NULL AND o."CompletedAt" IS NOT NULL;
+    """);
+
+static Task EnsureOutletReconciliationSchemaAsync(AppDbContext db) => db.Database.ExecuteSqlRawAsync("""
+    ALTER TABLE "OrderReturns" ADD COLUMN IF NOT EXISTS "RestockedCostPKR" numeric NOT NULL DEFAULT 0;
+    ALTER TABLE "OrderReturns" ADD COLUMN IF NOT EXISTS "JournalPending" boolean NOT NULL DEFAULT false;
+    ALTER TABLE "OrderReturns" ADD COLUMN IF NOT EXISTS "JournalRetryAt" timestamp with time zone;
+    CREATE INDEX IF NOT EXISTS "IX_OrderReturns_JournalRetryAt" ON "OrderReturns" ("JournalRetryAt") WHERE "JournalPending";
+    ALTER TABLE "StockLedgerEntries" ADD COLUMN IF NOT EXISTS "ReceivedFromOutlet" boolean NOT NULL DEFAULT false;
+    CREATE INDEX IF NOT EXISTS "IX_StockLedgerEntries_OutletBalance" ON "StockLedgerEntries"
+        ("BranchId", "ProductId", "CreatedAt" DESC, "Id" DESC) WHERE "ReceivedFromOutlet";
     """);
 
 static Task EnsurePurchaseReceiptSchemaAsync(AppDbContext db) => db.Database.ExecuteSqlRawAsync(@"
@@ -2430,7 +2442,11 @@ static async Task<string> GenerateReturnNumberAsync(AppDbContext db, Guid tenant
 static void RecalculateExpectedCash(CashShift shift)
 {
     shift.ExpectedCashPKR = shift.OpeningFloatPKR + shift.CashSalesPKR + shift.CashReceivedPKR - shift.CashPaidOutPKR;
-    if (shift.IsClosed) shift.VariancePKR = shift.ActualCashCountedPKR - shift.ExpectedCashPKR;
+    if (shift.IsClosed)
+    {
+        shift.VariancePKR = shift.ActualCashCountedPKR - shift.ExpectedCashPKR;
+        shift.ClosingUpdatedAt = DateTime.UtcNow;
+    }
 }
 
 static Task LockOrderAsync(AppDbContext db, Guid orderId) =>
@@ -2492,6 +2508,21 @@ static async Task<TimeZoneInfo> TenantTimeZoneAsync(AppDbContext db, Guid tenant
         .Where(s => s.TenantId == tenantId).Select(s => s.CountryCode).FirstOrDefaultAsync());
 
 /// <summary>Today's date where the business is.</summary>
+static bool TryLocationTimeZone(string? value, out TimeZoneInfo? zone)
+{
+    zone = null;
+    return string.IsNullOrWhiteSpace(value) ||
+        (value.Trim().Length <= 128 && TimeZoneInfo.TryFindSystemTimeZoneById(value.Trim(), out zone));
+}
+
+static async Task<TimeZoneInfo> ReportTimeZoneAsync(AppDbContext db, Guid tenantId, List<Guid> branchIds)
+{
+    var branchZone = await db.Branches.Where(b => b.TenantId == tenantId &&
+            (branchIds.Count == 1 ? branchIds.Contains(b.Id) : b.IsHeadOffice))
+        .Select(b => b.TimeZoneId).FirstOrDefaultAsync();
+    return TryLocationTimeZone(branchZone, out var zone) && zone != null ? zone : await TenantTimeZoneAsync(db, tenantId);
+}
+
 static DateTime BusinessToday(TimeZoneInfo zone) => TimeZoneInfo.ConvertTimeFromUtc(DateTime.UtcNow, zone).Date;
 
 /// <summary>A local calendar day as the UTC instants it runs between.</summary>
@@ -2559,6 +2590,7 @@ static async Task<string> GenerateStockRequestNumberAsync(AppDbContext db, Guid 
 /// always was. Every business gets a default legal entity, and its locations are placed in it.
 /// </summary>
 static Task EnsureOrganizationSchemaAsync(AppDbContext db) => db.Database.ExecuteSqlRawAsync(@"
+    ALTER TABLE ""Branches"" ADD COLUMN IF NOT EXISTS ""TimeZoneId"" text;
     CREATE TABLE IF NOT EXISTS ""Companies"" (
         ""Id"" uuid PRIMARY KEY,
         ""TenantId"" uuid NOT NULL,
@@ -4348,6 +4380,52 @@ static async Task PostSaleJournalIfNeededAsync(AppDbContext db, Order order)
     }
 }
 
+static async Task StageReturnJournalAsync(AppDbContext db, OrderReturn ret, string orderNumber)
+{
+    var lines = new List<(string, decimal, decimal)>
+    {
+        ("4000", ret.SubTotalRefundedPKR, 0),
+        (Pos.Api.Services.SaleMath.SettlementAccount(ret.RefundMethod), 0, ret.TotalRefundedPKR)
+    };
+    if (ret.TaxRefundedPKR > 0) lines.Add(("2100", ret.TaxRefundedPKR, 0));
+    if (ret.RestockedCostPKR > 0)
+    {
+        lines.Add(("1200", ret.RestockedCostPKR, 0));
+        lines.Add(("5000", 0, ret.RestockedCostPKR));
+    }
+    await PostJournalEntryAsync(db, ret.TenantId, ret.BranchId, ret.CreatedAt,
+        $"Return {ret.ReturnNumber} for order {orderNumber}", "OrderReturn", ret.Id, ret.CreatedBy, lines);
+}
+
+static async Task RetryOutletReturnJournalAsync(AppDbContext db, Guid id, CancellationToken ct)
+{
+    await using var tx = await db.Database.BeginTransactionAsync(ct);
+    try
+    {
+        await LockOrderAsync(db, id);
+        var ret = await db.OrderReturns.FirstOrDefaultAsync(r => r.Id == id && r.JournalPending, ct);
+        if (ret == null) return;
+        if (await HasAccountingAsync(db, ret.TenantId) && !await db.JournalEntries.AnyAsync(j =>
+            j.TenantId == ret.TenantId && j.ReferenceType == "OrderReturn" && j.ReferenceId == id && j.ReversalOfEntryId == null, ct))
+        {
+            var number = await db.Orders.Where(o => o.Id == ret.OrderId).Select(o => o.OrderNumber).SingleAsync(ct);
+            await StageReturnJournalAsync(db, ret, number);
+        }
+        ret.JournalPending = false;
+        ret.JournalRetryAt = null;
+        await db.SaveChangesAsync(ct);
+        await tx.CommitAsync(ct);
+    }
+    catch (Exception ex) when (!ct.IsCancellationRequested)
+    {
+        await tx.RollbackAsync(ct);
+        db.ChangeTracker.Clear();
+        await db.OrderReturns.Where(r => r.Id == id).ExecuteUpdateAsync(setters =>
+            setters.SetProperty(r => r.JournalRetryAt, DateTime.UtcNow.AddMinutes(1)), ct);
+        Console.WriteLine($"[Accounting] Failed to post synced return {id}: {ex.Message}");
+    }
+}
+
 static async Task RetrySaleJournalsAsync(IServiceProvider services, CancellationToken ct)
 {
     using var timer = new PeriodicTimer(TimeSpan.FromSeconds(20));
@@ -4366,6 +4444,10 @@ static async Task RetrySaleJournalsAsync(IServiceProvider services, Cancellation
                 if (db.Entry(order).State == EntityState.Detached) db.Attach(order);
                 await PostSaleJournalIfNeededAsync(db, order);
             }
+            var returns = await db.OrderReturns.Where(r => r.JournalPending && (r.JournalRetryAt == null || r.JournalRetryAt <= now))
+                .OrderBy(r => r.JournalRetryAt).ThenBy(r => r.CreatedAt).Select(r => r.Id).Take(40).ToListAsync(ct);
+            foreach (var id in returns)
+                await RetryOutletReturnJournalAsync(db, id, ct);
         }
         catch (Exception ex) when (!ct.IsCancellationRequested)
         {
@@ -6703,6 +6785,9 @@ api.MapPost("/branches", async (
     if (string.IsNullOrWhiteSpace(dto.Name))
         return Results.BadRequest(new { message = "A branch name is required." });
 
+    if (!TryLocationTimeZone(dto.TimeZoneId, out var zone))
+        return Results.BadRequest(new { message = "Choose a valid time zone, such as America/Los_Angeles." });
+
     var tenant = await db.Tenants.IgnoreQueryFilters().FirstOrDefaultAsync(t => t.Id == tenantId.Value);
     if (tenant == null) return Results.NotFound();
 
@@ -6732,6 +6817,7 @@ api.MapPost("/branches", async (
         Address = dto.Address?.Trim() ?? "",
         Phone = dto.Phone?.Trim() ?? "",
         // The tax jurisdiction, when the location names one; otherwise set per location later.
+        TimeZoneId = zone?.Id,
         RegionCode = string.IsNullOrWhiteSpace(dto.StateCode) ? null : dto.StateCode.Trim().ToUpperInvariant(),
         CompanyId = dto.CompanyId ?? (await GetOrCreateDefaultCompanyAsync(db, tenantId.Value, tenant.Name)).Id,
         RegionId = dto.RegionId,
@@ -6759,7 +6845,7 @@ api.MapPost("/branches", async (
 
     return Results.Ok(new
     {
-        branch.Id, branch.Name, branch.Code, branch.City, branch.IsHeadOffice,
+        branch.Id, branch.Name, branch.Code, branch.City, branch.IsHeadOffice, branch.TimeZoneId,
         locationType = branch.LocationType.ToString(), branch.CanSell, branch.HoldsStock, branch.CompanyId, branch.RegionId,
         posEdition = branch.PosEdition?.ToString(),
         locations = new { inUse = locations.InUse, limit = locations.Limit, remaining = locations.Remaining, isNearLimit = locations.IsNearLimit }
@@ -6776,6 +6862,10 @@ api.MapPut("/branches/{id:guid}", async (AppDbContext db, HttpContext http, Pos.
     if (tenantId == null && !http.IsSuperAdmin()) return Results.Unauthorized();
     var branch = await db.Branches.FirstOrDefaultAsync(b => b.Id == id && (http.IsSuperAdmin() || b.TenantId == tenantId!.Value));
     if (branch == null) return Results.NotFound(new { message = "Branch not found" });
+
+    if (http.GetBranchId() is Guid pinned && pinned != branch.Id) return Results.Forbid();
+    if (!TryLocationTimeZone(dto.TimeZoneId, out var zone))
+        return Results.BadRequest(new { message = "Choose a valid time zone, such as America/Los_Angeles." });
 
     var regionId = dto.RegionId == Guid.Empty ? null : dto.RegionId;
     var companyError = await CheckCompanyAndRegionAsync(db, branch.TenantId, dto.CompanyId, regionId);
@@ -6823,6 +6913,7 @@ api.MapPut("/branches/{id:guid}", async (AppDbContext db, HttpContext http, Pos.
     if (!string.IsNullOrWhiteSpace(dto.City)) branch.City = dto.City.Trim();
     if (dto.Phone != null) branch.Phone = dto.Phone;
     if (dto.RegionCode != null) branch.RegionCode = string.IsNullOrWhiteSpace(dto.RegionCode) ? null : dto.RegionCode.Trim().ToUpperInvariant();
+    if (dto.TimeZoneId != null) branch.TimeZoneId = zone?.Id;
     if (dto.CompanyId.HasValue) branch.CompanyId = dto.CompanyId.Value;
     if (dto.RegionId.HasValue) branch.RegionId = regionId;
     var previousEdition = branch.PosEdition;
@@ -8275,6 +8366,9 @@ api.MapPost("/orders/{id:guid}/returns", async (AppDbContext db, HttpContext htt
         return Results.BadRequest(new { message = "Choose what the customer is bringing back." });
 
     // What has already come back from each line, so the same unit can never be refunded twice.
+    if (order.HostReportedStockCostPKR != null)
+        return Results.Conflict(new { message = "Record the refund on the outlet host that made this sale. Head office receives it on the next sync." });
+
     var itemIds = order.Items.Select(i => i.Id).ToList();
     var alreadyReturned = await db.OrderReturnLines.Where(l => itemIds.Contains(l.OrderItemId))
         .GroupBy(l => l.OrderItemId)
@@ -8397,6 +8491,7 @@ api.MapPost("/orders/{id:guid}/returns", async (AppDbContext db, HttpContext htt
         }
     }
 
+    ret.RestockedCostPKR = Math.Round(restockedCost, 2);
     order.RefundedPKR += ret.TotalRefundedPKR;
     db.OrderReturns.Add(ret);
     await WriteAuditAsync(db, order.TenantId, currentUser, "OrderReturned", "Order", order.Id,
@@ -8407,23 +8502,9 @@ api.MapPost("/orders/{id:guid}/returns", async (AppDbContext db, HttpContext htt
     // and restocked goods move from cost of sales back into inventory.
     if (await HasAccountingAsync(db, order.TenantId))
     {
-        JournalEntry? entry = null;
         try
         {
-            var lines = new List<(string, decimal, decimal)>
-            {
-                ("4000", ret.SubTotalRefundedPKR, 0),
-                (Pos.Api.Services.SaleMath.SettlementAccount(refundMethod), 0, ret.TotalRefundedPKR)
-            };
-            if (ret.TaxRefundedPKR > 0) lines.Add(("2100", ret.TaxRefundedPKR, 0));
-            var restocked = Math.Round(restockedCost, 2);
-            if (restocked > 0)
-            {
-                lines.Add(("1200", restocked, 0));
-                lines.Add(("5000", 0, restocked));
-            }
-            entry = await PostJournalEntryAsync(db, order.TenantId, order.BranchId, ret.CreatedAt,
-                $"Return {ret.ReturnNumber} — Order #{order.OrderNumber}", "OrderReturn", ret.Id, ret.CreatedBy, lines);
+            await StageReturnJournalAsync(db, ret, order.OrderNumber);
             await db.SaveChangesAsync();
         }
         catch (Exception ex)
@@ -9659,10 +9740,9 @@ api.MapPost("/cash-shifts/{id}/close", async (AppDbContext db, HttpContext http,
 
     shift.ActualCashCountedPKR = dto.ActualCashCounted;
     shift.Notes = NullIfBlank(dto.Notes);
-    RecalculateExpectedCash(shift);
-    shift.VariancePKR = dto.ActualCashCounted - shift.ExpectedCashPKR;
     shift.ClosedAt = DateTime.UtcNow;
     shift.IsClosed = true;
+    RecalculateExpectedCash(shift);
     await db.SaveChangesAsync();
     await tx.CommitAsync();
     return Results.Ok(shift);
@@ -9759,7 +9839,7 @@ api.MapGet("/reports/cash-sales", async (AppDbContext db, HttpContext http, Guid
     var (tenantId, branchIds, scopeError) = await ReportLocationsAsync(http, db, branchId, allLocations == true);
     if (scopeError != null) return scopeError;
 
-    var zone = await TenantTimeZoneAsync(db, tenantId);
+    var zone = await ReportTimeZoneAsync(db, tenantId, branchIds);
     var reportDate = DateTime.TryParse(date, out var parsed) ? parsed.Date : BusinessToday(zone);
     var (startOfDay, endOfDay) = BusinessDayUtc(reportDate, zone);
 
@@ -9772,6 +9852,7 @@ api.MapGet("/reports/cash-sales", async (AppDbContext db, HttpContext http, Guid
 
     return Results.Ok(new
     {
+        timeZoneId = zone.Id,
         date = reportDate.ToString("yyyy-MM-dd"),
         totalCashSalesPKR = orders.Sum(o => o.TotalPKR),
         orderCount = orders.Count,
@@ -9789,7 +9870,7 @@ api.MapGet("/reports/card-sales", async (AppDbContext db, HttpContext http, Guid
     var (tenantId, branchIds, scopeError) = await ReportLocationsAsync(http, db, branchId, allLocations == true);
     if (scopeError != null) return scopeError;
 
-    var zone = await TenantTimeZoneAsync(db, tenantId);
+    var zone = await ReportTimeZoneAsync(db, tenantId, branchIds);
     var reportDate = DateTime.TryParse(date, out var parsed) ? parsed.Date : BusinessToday(zone);
     var (startOfDay, endOfDay) = BusinessDayUtc(reportDate, zone);
 
@@ -9803,6 +9884,7 @@ api.MapGet("/reports/card-sales", async (AppDbContext db, HttpContext http, Guid
 
     return Results.Ok(new
     {
+        timeZoneId = zone.Id,
         date = reportDate.ToString("yyyy-MM-dd"),
         totalCardSalesPKR = orders.Sum(o => o.TotalPKR),
         orderCount = orders.Count,
@@ -9920,6 +10002,43 @@ api.MapGet("/inventory", async (AppDbContext db, HttpContext http, Guid branchId
     return Results.Ok(rows);
 }).AddEndpointFilter(new Pos.Api.Middlewares.RequireFeatureFilter(nameof(SaaSPackageConfig.HasInventoryManagement)))
   .AddEndpointFilter(new Pos.Api.Middlewares.RequireModuleFilter("inventory", "view"));
+
+api.MapGet("/inventory/outlet-reconciliation", async (AppDbContext db, HttpContext http, Guid branchId, string? search, int? page) =>
+{
+    var (_, scopedBranchId, scopeError) = await ResolveScopeAsync(http, db, null, branchId);
+    if (scopeError != null) return scopeError;
+    const int pageSize = 100;
+    var pageNumber = Math.Clamp(page ?? 1, 1, 100000);
+    var movements = db.StockLedgerEntries.AsNoTracking().Where(m =>
+        m.BranchId == scopedBranchId && m.ReceivedFromOutlet && m.ProductId != null);
+    var recorded = db.BranchStocks.AsNoTracking().Where(s => s.BranchId == scopedBranchId);
+    var products = db.Products.AsNoTracking().Where(p =>
+        movements.Any(m => m.ProductId == p.Id) || recorded.Any(s => s.ProductId == p.Id));
+    var term = search?.Trim().ToLowerInvariant();
+    if (!string.IsNullOrEmpty(term))
+        products = products.Where(p => p.Name.ToLower().Contains(term) || p.SKU.ToLower().Contains(term));
+
+    var pageProducts = await products.OrderBy(p => p.Name).ThenBy(p => p.Id)
+        .Skip((pageNumber - 1) * pageSize).Take(pageSize + 1).Select(p => new { p.Id, p.Name, p.SKU }).ToListAsync();
+    var ids = pageProducts.Take(pageSize).Select(p => p.Id).ToList();
+    var known = await recorded.Where(s => ids.Contains(s.ProductId))
+        .ToDictionaryAsync(s => s.ProductId, s => s.QuantityOnHand);
+    var latest = await movements.Where(m => ids.Contains(m.ProductId!.Value))
+        .GroupBy(m => m.ProductId!.Value).Select(g => g.OrderByDescending(m => m.CreatedAt).ThenByDescending(m => m.Id)
+            .Select(m => new { m.ProductId, m.BalanceAfter, m.CreatedAt }).First())
+        .ToDictionaryAsync(m => m.ProductId!.Value);
+    return Results.Ok(new
+    {
+        rows = pageProducts.Take(pageSize).Select(product => new
+        {
+            productId = product.Id, productName = product.Name, sku = product.SKU,
+            reportedQuantity = latest.GetValueOrDefault(product.Id)?.BalanceAfter,
+            reportedAt = latest.GetValueOrDefault(product.Id)?.CreatedAt,
+            recordedQuantity = known.TryGetValue(product.Id, out var quantity) ? (decimal?)quantity : null
+        }),
+        hasNext = pageProducts.Count > pageSize
+    });
+}).AddEndpointFilter(new Pos.Api.Middlewares.RequireModuleFilter("inventory", "view"));
 
 // One location's batches, earliest expiry first — for the stock screen.
 api.MapGet("/inventory/batches", async (AppDbContext db, HttpContext http, Guid branchId, Guid? productId) =>
@@ -10954,7 +11073,7 @@ api.MapGet("/reports/daily-z", async (AppDbContext db, HttpContext http, Guid? b
     var (tenantId, branchIds, scopeError) = await ReportLocationsAsync(http, db, branchId, allLocations == true);
     if (scopeError != null) return scopeError;
 
-    var zone = await TenantTimeZoneAsync(db, tenantId);
+    var zone = await ReportTimeZoneAsync(db, tenantId, branchIds);
     var targetDate = (date ?? BusinessToday(zone)).Date;
     var (dayStart, dayEnd) = BusinessDayUtc(targetDate, zone);
     // A sale belongs to the day it was made: one rung up offline counts on that day, not the day it synced.
@@ -10970,10 +11089,10 @@ api.MapGet("/reports/daily-z", async (AppDbContext db, HttpContext http, Guid? b
         .Select(r => new { r.BranchId, r.RefundMethod, r.TotalRefundedPKR, r.TaxRefundedPKR }).ToListAsync();
     var cashRefunds = refunds.Where(r => r.RefundMethod == PaymentMethod.Cash).ToList();
 
-    // Every till session opened that day; each location's latest one is its closing. A location
-    // that opened no till has no float — never an invented one.
-    var shifts = await db.CashShifts.Where(s => branchIds.Contains(s.BranchId) && s.OpenedAt >= dayStart && s.OpenedAt < dayEnd)
-        .OrderByDescending(s => s.OpenedAt).ToListAsync();
+    // Attribute an overnight closing to the day the cashier actually counted the drawer.
+    var shifts = await db.CashShifts.Where(s => branchIds.Contains(s.BranchId) &&
+            (s.ClosedAt ?? s.OpenedAt) >= dayStart && (s.ClosedAt ?? s.OpenedAt) < dayEnd)
+        .OrderByDescending(s => s.ClosedAt ?? s.OpenedAt).ToListAsync();
     var openingFloat = shifts.Sum(s => s.OpeningFloatPKR);
     var cashSales = cashOrders.Sum(o => o.TotalPKR);
     var cashRefunded = cashRefunds.Sum(r => r.TotalRefundedPKR);
@@ -10984,7 +11103,7 @@ api.MapGet("/reports/daily-z", async (AppDbContext db, HttpContext http, Guid? b
     var tallyShift = branchIds.Count == 1 && shifts.Count == 1 ? shifts[0] : null;
     return Results.Ok(new
     {
-        period = targetDate.ToString("yyyy-MM-dd"), shiftId = tallyShift?.Id.ToString(),
+        period = targetDate.ToString("yyyy-MM-dd"), timeZoneId = zone.Id, shiftId = tallyShift?.Id.ToString(),
         locations = branchIds.Count,
         // Each till session's close, for head office to read — counted at the outlet, never here.
         closings = shifts.Select(s => new
@@ -11021,7 +11140,7 @@ api.MapGet("/reports/sales-by-category", async (AppDbContext db, HttpContext htt
     var pricesIncludeTax = settings?.PricesIncludeTax == true;
     decimal NetOf(decimal amount) => pricesIncludeTax ? Math.Round(amount / (1 + categoryTaxRate), 2) : amount;
     decimal TaxOf(decimal amount) => pricesIncludeTax ? Math.Round(amount - amount / (1 + categoryTaxRate), 2) : Math.Round(amount * categoryTaxRate, 2);
-    var zone = BusinessTimeZone(settings?.CountryCode);
+    var zone = await ReportTimeZoneAsync(db, tenantId, branchIds);
     var since = BusinessDayUtc(BusinessToday(zone).AddDays(-(days ?? 7)), zone).StartUtc;
     var items = await db.Orders.Where(o => branchIds.Contains(o.BranchId) && o.CreatedAt >= since && o.IsPaid)
         .SelectMany(o => o.Items).Include(i => i.Product).ThenInclude(p => p!.Category).ToListAsync();
@@ -11037,7 +11156,7 @@ api.MapGet("/reports/item-performance", async (AppDbContext db, HttpContext http
     var (tenantId, branchIds, scopeError) = await ReportLocationsAsync(http, db, branchId, allLocations == true);
     if (scopeError != null) return scopeError;
 
-    var zone = await TenantTimeZoneAsync(db, tenantId);
+    var zone = await ReportTimeZoneAsync(db, tenantId, branchIds);
     var since = BusinessDayUtc(BusinessToday(zone).AddDays(-(days ?? 7)), zone).StartUtc;
     var items = await db.Orders.Where(o => branchIds.Contains(o.BranchId) && o.CreatedAt >= since && o.IsPaid)
         .SelectMany(o => o.Items).Include(i => i.Product).ThenInclude(p => p!.Category).ToListAsync();
@@ -11063,7 +11182,7 @@ api.MapGet("/reports/tax-audit", async (AppDbContext db, HttpContext http, Guid?
         primaryTaxRate = cashRate;
         secondaryTaxRate = digitalRate;
     }
-    var zone = BusinessTimeZone(settings?.CountryCode);
+    var zone = await ReportTimeZoneAsync(db, tenantId, branchIds);
     var today = BusinessToday(zone);
     var start = BusinessDayUtc(startDate?.Date ?? today.AddDays(-(days ?? 7)), zone).StartUtc;
     var end = endDate.HasValue ? BusinessDayUtc(endDate.Value.Date, zone).EndUtc : DateTime.UtcNow;
@@ -15968,7 +16087,7 @@ api.MapGet("/analytics/smart", async (AppDbContext db, HttpContext http, int? da
     if (scopeError != null) return scopeError;
     var targetDays = days ?? 30;
     if (targetDays is < 1 or > 366) return Results.BadRequest(new { message = "Choose between 1 and 366 days." });
-    var zone = await TenantTimeZoneAsync(db, tenantId);
+    var zone = await ReportTimeZoneAsync(db, tenantId, branchIds);
     var today = BusinessToday(zone);
     var firstDay = today.AddDays(1 - targetDays);
     var since = BusinessDayUtc(firstDay, zone).StartUtc;
@@ -18722,6 +18841,7 @@ app.MapPost("/api/sync/receive", async (
     }
     catch (Exception ex)
     {
+        db.ChangeTracker.Clear();
         db.SyncLogs.Add(new SyncLog
         {
             TenantId = host.TenantId,
@@ -18753,14 +18873,14 @@ app.MapPost("/api/sync/receive", async (
         BatchId = batchId,
         RecordsAttempted = attempted,
         RecordsSucceeded = result.Accepted,
-        RecordsFailed = result.Rejected,
-        Status = result.Rejected == 0 ? SyncStatus.Success : SyncStatus.Partial,
+        RecordsFailed = result.Rejected + result.Deferred,
+        Status = result.Rejected == 0 && result.Deferred == 0 ? SyncStatus.Success : SyncStatus.Partial,
         ErrorMessage = result.RejectionSummary,
         StartedAt = now,
         CompletedAt = DateTime.UtcNow
     });
 
-    if (result.Rejected == 0) host.LastSyncedAt = DateTime.UtcNow;
+    if (result.Rejected == 0 && result.Deferred == 0) host.LastSyncedAt = DateTime.UtcNow;
     host.LastSeenAt = DateTime.UtcNow;
     await db.SaveChangesAsync();
 
@@ -18769,6 +18889,8 @@ app.MapPost("/api/sync/receive", async (
     // separately so both sides can see the loss instead of it vanishing into a green tick.
     return Results.Ok(new
     {
+        entityType = dto.EntityType,
+        deferred = result.Deferred,
         accepted = result.Accepted,
         newRecords = result.NewRecords,
         duplicates = result.Duplicates,
@@ -18797,6 +18919,9 @@ app.MapGet("/api/sync/entitlements", async (
 
     var host = gate.Host!;
     var ent = await entitlements.GetAsync(tenantId);
+    var reportingLocation = await db.Branches.IgnoreQueryFilters()
+        .Where(b => b.TenantId == tenantId && b.Id == host.BranchId)
+        .Select(b => new { b.Id, TimeZoneId = b.TimeZoneId ?? "" }).SingleOrDefaultAsync();
     host.LastSeenAt = DateTime.UtcNow;
     await db.SaveChangesAsync();
 
@@ -18808,6 +18933,7 @@ app.MapGet("/api/sync/entitlements", async (
         ent.MaxBranches, ent.MaxCounters, ent.MaxOrderTabs, ent.MaxUsers,
         features = ent.Features,
         capabilities = ent.Capabilities,
+        reportingLocation,
         packs = ent.PackKeys,
         primaryPack = ent.PrimaryPackKey,
         deploymentMode = ent.DeploymentMode.ToString(),
@@ -19313,7 +19439,7 @@ public record TaxCompanyNumbersDto(Guid Id, string? Ntn, string? Strn);
 /// <summary>RegionCode is the tax jurisdiction; RegionId the grouping (Guid.Empty clears it).</summary>
 public record UpdateBranchDto(string? Name, string? Address, string? City, string? Phone, string? RegionCode, int? AllowedCounters, int? AllowedOrderTabs,
     LocationType? LocationType = null, bool? CanSell = null, bool? HoldsStock = null, Guid? CompanyId = null, Guid? RegionId = null,
-    SubscriptionTier? PosEdition = null);
+    SubscriptionTier? PosEdition = null, string? TimeZoneId = null);
 public record SaveCompanyDto(string? LegalName, string? TradeName, string? TaxRegistrationNumber, string? SalesTaxRegistrationNumber, string? Address);
 /// <summary>SellingPricePKR null = the company price; IsAvailable false = not sold at that branch.</summary>
 public record SetBranchPriceDto(Guid BranchId, decimal? SellingPricePKR, bool IsAvailable = true);
@@ -19702,4 +19828,4 @@ public record ChangePlanDto(string PlanCode, string? Reason);
 /// <summary>LocationType is Branch (default) or Warehouse; a head office is created through enable-hq.</summary>
 public record CreateBranchDto(string Name, string? Code, string? City, string? Address, string? Phone, string? StateCode,
     LocationType? LocationType = null, bool? CanSell = null, bool? HoldsStock = null, Guid? CompanyId = null, Guid? RegionId = null,
-    SubscriptionTier? PosEdition = null);
+    SubscriptionTier? PosEdition = null, string? TimeZoneId = null);

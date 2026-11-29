@@ -81,6 +81,24 @@ public class HostEntitlementMirror
         if (mode is { } resolvedMode && tenant.DeploymentMode != resolvedMode)
         { tenant.DeploymentMode = resolvedMode; tenantChanged = true; }
 
+        if (root.TryGetProperty("reportingLocation", out var location) && location.ValueKind == JsonValueKind.Object &&
+            Guid.TryParse(Str(location, "id"), out var locationId) && location.TryGetProperty("timeZoneId", out var zoneValue))
+        {
+            var zone = zoneValue.ValueKind == JsonValueKind.String ? zoneValue.GetString() : null;
+            if (zoneValue.ValueKind == JsonValueKind.Null || (zone != null &&
+                (zone.Length == 0 || TimeZoneInfo.TryFindSystemTimeZoneById(zone, out _))))
+            {
+                if (zone?.Length == 0) zone = null;
+                var branch = await _db.Branches.IgnoreQueryFilters().FirstOrDefaultAsync(
+                    b => b.TenantId == tenantId && b.Id == locationId, ct);
+                if (branch != null && branch.TimeZoneId != zone)
+                {
+                    branch.TimeZoneId = zone;
+                    tenantChanged = true;
+                }
+            }
+        }
+
         // --- The snapshot ---------------------------------------------------
         var snapshot = await _db.TenantEntitlementSnapshots.IgnoreQueryFilters()
             .FirstOrDefaultAsync(s => s.TenantId == tenantId, ct);

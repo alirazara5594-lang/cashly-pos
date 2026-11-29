@@ -47,6 +47,85 @@ public class SyncReceiverTests
         });
 
     [Fact]
+    public async Task Outlet_return_waits_for_its_sale_then_updates_refunds_once()
+    {
+        using var db = new TestDatabase();
+        db.SeedTenant();
+        var orderId = Guid.NewGuid();
+        var sale = OrderRecord(db, orderId, db.SeedProduct());
+        var itemId = sale["items"][0].GetProperty("id").GetGuid();
+        var returnId = Guid.NewGuid();
+        var refund = Record.Of(new
+        {
+            id = returnId, branchId = db.BranchId, orderId, returnNumber = "RET-TEST-001",
+            refundMethod = "Cash", subTotalRefundedPKR = 600, taxRefundedPKR = 50, totalRefundedPKR = 650,
+            restocked = true, restockedCostPKR = 100, createdAt = "2026-01-03T12:00:00Z",
+            lines = new[] { new { id = Guid.NewGuid(), orderItemId = itemId, quantity = 1, unitPricePKR = 650, totalPKR = 650 } }
+        });
+        var early = await db.Receiver.ReceiveAsync(db.TenantId, "OrderReturn", Record.Batch(refund));
+        Assert.Equal(1, early.Deferred);
+        Assert.Equal(0, early.Accepted + early.Rejected);
+
+        await db.Receiver.ReceiveAsync(db.TenantId, "Order", Record.Batch(sale));
+        var result = await db.Receiver.ReceiveAsync(db.TenantId, "OrderReturn", Record.Batch(refund, refund));
+        Assert.Equal(1, result.NewRecords);
+        Assert.Equal(1, result.Duplicates);
+        var restored = await db.Db.OrderReturns.AsNoTracking().Include(r => r.Lines).SingleAsync();
+        Assert.Equal(returnId, restored.Id);
+        Assert.Equal(100m, restored.RestockedCostPKR);
+        Assert.True(restored.JournalPending);
+        Assert.Equal(itemId, Assert.Single(restored.Lines).OrderItemId);
+        Assert.Equal(650m, await db.Db.Orders.Where(o => o.Id == orderId).Select(o => o.RefundedPKR).SingleAsync());
+    }
+
+    [Fact]
+    public async Task Late_offline_cash_revises_the_same_closing_without_replacing_the_count()
+    {
+        using var db = new TestDatabase();
+        db.SeedTenant();
+        var id = Guid.NewGuid();
+        var original = Record.Of(new { id, branchId = db.BranchId, openedAt = "2026-01-02T09:00:00Z",
+            closedAt = "2026-01-02T20:00:00Z", openingFloatPKR = 100, cashSalesPKR = 20,
+            expectedCashPKR = 120, actualCashCountedPKR = 140, variancePKR = 20 });
+        await db.Receiver.ReceiveAsync(db.TenantId, "CashShift", Record.Batch(original));
+
+        var revised = new Dictionary<string, JsonElement>(original);
+        foreach (var (key, value) in Record.Of(new { closingUpdatedAt = "2026-01-03T01:00:00Z",
+            cashSalesPKR = 40, expectedCashPKR = 140, variancePKR = 0 }))
+            revised[key] = value;
+        await db.Receiver.ReceiveAsync(db.TenantId, "CashShift", Record.Batch(revised, original, revised));
+
+        var shift = await db.Db.CashShifts.AsNoTracking().SingleAsync();
+        Assert.Equal(id, shift.Id);
+        Assert.Equal(40m, shift.CashSalesPKR);
+        Assert.Equal(140m, shift.ActualCashCountedPKR);
+        Assert.Equal(140m, shift.ExpectedCashPKR);
+        Assert.Equal(0m, shift.VariancePKR);
+        Assert.Equal(new DateTime(2026, 1, 2, 20, 0, 0), shift.ClosedAt);
+    }
+
+    [Fact]
+    public async Task Stock_movement_replay_restores_an_older_missing_product_link()
+    {
+        using var db = new TestDatabase();
+        db.SeedTenant();
+        var product = db.SeedProduct();
+        var id = Guid.NewGuid();
+        var old = Record.Of(new { id, branchId = db.BranchId, quantityChange = -3, balanceAfter = 7 });
+        await db.Receiver.ReceiveAsync(db.TenantId, "StockLedgerEntry", Record.Batch(old));
+
+        var current = new Dictionary<string, JsonElement>(old);
+        current["productId"] = Record.Of(new { productId = product })["productId"];
+        await db.Receiver.ReceiveAsync(db.TenantId, "StockLedgerEntry", Record.Batch(current, current));
+
+        var movement = await db.Db.StockLedgerEntries.AsNoTracking().SingleAsync();
+        Assert.Equal(product, movement.ProductId);
+        Assert.Equal(-3m, movement.QuantityChange);
+        Assert.Equal(7m, movement.BalanceAfter);
+        Assert.True(movement.ReceivedFromOutlet);
+    }
+
+    [Fact]
     public async Task Order_is_persisted_with_its_lines()
     {
         using var db = new TestDatabase();

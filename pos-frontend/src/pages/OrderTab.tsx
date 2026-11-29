@@ -125,7 +125,7 @@ const WaiterTicket = ({ storageKey }: { storageKey: string }) => {
       const { tax } = cartTax(tabCart, 0, branchTax?.cashRate ?? tenantSettings?.defaultTaxRate ?? cashTaxRatePercent,
         inclusive, branchTax?.decimals ?? tenantSettings?.decimalPlaces ?? 0);
       const payload: CreateOrderPayload = pending ?? {
-        clientLocalId: 'waiter:' + (crypto.randomUUID?.() ?? Date.now() + '-' + Math.random().toString(36).slice(2)),
+        clientLocalId: 'waiter:' + crypto.getRandomValues(new Uint32Array(4)).join('-'),
         branchId: selectedBranch.id,
         orderType: 'DineIn',
         tableNumber: activeTable,

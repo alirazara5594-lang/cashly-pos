@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
     Installs Cashly on a Windows machine as an ERP host, a POS terminal, or both.
 
@@ -53,7 +53,8 @@ param(
     [string]$HostAddress,
 
     [string]$InstallPath = 'C:\Program Files\Cashly',
-    [switch]$SkipFirewall
+    [switch]$SkipFirewall,
+    [switch]$Reconfigure
 )
 
 $ErrorActionPreference = 'Stop'
@@ -63,6 +64,21 @@ function Write-Ok($msg)   { Write-Host "   OK  $msg" -ForegroundColor Green }
 function Write-Warn2($msg){ Write-Host "   !   $msg" -ForegroundColor Yellow }
 
 $isHost = $InstallType -in @('ERP', 'ERPPOS')
+$configPath = Join-Path $InstallPath 'appsettings.Production.json'
+$existingConfig = if (Test-Path -LiteralPath $configPath) {
+    Get-Content -LiteralPath $configPath -Raw | ConvertFrom-Json
+}
+$writeConfig = !$existingConfig -or $Reconfigure
+if ($existingConfig -and !$Reconfigure) {
+    $savedHost = $existingConfig.Host
+    $Port = $savedHost.Port
+    $expectedMode = if ($isHost) { 'BusinessHost' } else { 'Client' }
+    $expectedSurface = switch ($InstallType) { 'ERP' { 'Erp' } 'POS' { 'Pos' } 'ERPPOS' { 'Hybrid' } }
+    if ($savedHost.Mode -ne $expectedMode -or $savedHost.Surface -ne $expectedSurface -or
+        $Port -lt 1 -or $Port -gt 65535) {
+        throw 'The saved role or port differs from this installation. Review the settings and use -Reconfigure to change them.'
+    }
+}
 
 Write-Host @"
 
@@ -74,10 +90,10 @@ Write-Host @"
 
 # --- Validate the combination before touching the machine -------------------
 # Catching a contradictory argument set now is far kinder than half-installing and failing later.
-if ($isHost -and -not $DbPassword) {
+if ($writeConfig -and $isHost -and -not $DbPassword) {
     throw "-DbPassword is required for an $InstallType install (this machine runs the database)."
 }
-if ($InstallType -eq 'POS' -and -not $HostAddress) {
+if ($writeConfig -and $InstallType -eq 'POS' -and -not $HostAddress) {
     throw "-HostAddress is required for a POS install (the address of the PC running the business host)."
 }
 if ($CloudUrl -and -not $BusinessId) {
@@ -117,52 +133,62 @@ Write-Ok "Install directory ready"
 # The whole point of the installer: write the one file that tells this machine what it is.
 Write-Step "Writing configuration"
 
-$hostMode = if ($isHost) { 'BusinessHost' } else { 'Client' }
+if ($writeConfig) {
+    $hostMode = if ($isHost) { 'BusinessHost' } else { 'Client' }
 
-$config = [ordered]@{
-    Host = [ordered]@{
-        Mode = $hostMode
-        # ERP  -> back office only, no till on this machine
-        # POS  -> till only
-        # Hybrid -> both, which is what ERPPOS means
-        Surface = switch ($InstallType) { 'ERP' { 'Erp' } 'POS' { 'Pos' } 'ERPPOS' { 'Hybrid' } }
-        Port = $Port
+    $config = [ordered]@{
+        Host = [ordered]@{
+            Mode = $hostMode
+            # ERP  -> back office only, no till on this machine
+            # POS  -> till only
+            # Hybrid -> both, which is what ERPPOS means
+            Surface = switch ($InstallType) { 'ERP' { 'Erp' } 'POS' { 'Pos' } 'ERPPOS' { 'Hybrid' } }
+            Port = $Port
+        }
     }
-}
 
-if ($isHost) {
-    $config['ConnectionStrings'] = [ordered]@{
-        DefaultConnection = "Host=localhost;Port=5432;Database=$DbName;Username=$DbUser;Password=$DbPassword"
+    if ($isHost) {
+        $config['ConnectionStrings'] = [ordered]@{
+            DefaultConnection = "Host=localhost;Port=5432;Database=$DbName;Username=$DbUser;Password=$DbPassword"
+        }
+        # A per-install signing key. Shipping a fixed one would mean every Cashly install in the
+        # country could mint tokens for every other.
+        $jwtKey = $existingConfig.Jwt.Key
+        if (!$jwtKey) {
+            $keyBytes = New-Object byte[] 48
+            $random = [Security.Cryptography.RandomNumberGenerator]::Create()
+            try { $random.GetBytes($keyBytes) } finally { $random.Dispose() }
+            $jwtKey = [Convert]::ToBase64String($keyBytes)
+        }
+        $config['Jwt'] = [ordered]@{ Key = $jwtKey }
     }
-    # A per-install signing key. Shipping a fixed one would mean every Cashly install in the
-    # country could mint tokens for every other.
-    $jwtKey = [Convert]::ToBase64String((1..48 | ForEach-Object { Get-Random -Maximum 256 }))
-    $config['Jwt'] = [ordered]@{ Key = $jwtKey }
-}
 
-if ($CloudUrl) {
-    $config['Host']['CloudUrl'] = $CloudUrl
-    $config['Host']['SyncIntervalMinutes'] = $SyncIntervalMinutes
-    if ($BusinessId) { $config['Host']['BusinessId'] = $BusinessId }
-    if ($SyncKey)    { $config['Host']['SyncKey']    = $SyncKey }
-    elseif ($BusinessId) {
-        # The cloud stores only a hash, so the key can only come back once — from the head-office
-        # registration that issues it. Without it every push and pull is refused, by design.
-        Write-Warn2 "No -SyncKey supplied. Sync will be refused until one is issued."
-        Write-Warn2 "Register this host in head office, then put the returned syncKey into"
-        Write-Warn2 "Host.SyncKey in $configPath."
+    if ($CloudUrl) {
+        $config['Host']['CloudUrl'] = $CloudUrl
+        $config['Host']['SyncIntervalMinutes'] = $SyncIntervalMinutes
+        if ($BusinessId) { $config['Host']['BusinessId'] = $BusinessId }
+        if ($SyncKey)    { $config['Host']['SyncKey']    = $SyncKey }
+        elseif ($BusinessId) {
+            # The cloud stores only a hash, so the key can only come back once — from the head-office
+            # registration that issues it. Without it every push and pull is refused, by design.
+            Write-Warn2 "No -SyncKey supplied. Sync will be refused until one is issued."
+            Write-Warn2 "Register this host in head office, then put the returned syncKey into"
+            Write-Warn2 "Host.SyncKey in $configPath."
+        }
     }
-}
 
-if ($InstallType -eq 'POS') {
-    # A POS holds no database and no signing key. All it needs is where to find its host; the
-    # pairing code entered on first launch is what actually authorises it.
-    $config['Host']['ConnectTo'] = "http://${HostAddress}:${Port}"
-}
+    if ($InstallType -eq 'POS') {
+        # A POS holds no database and no signing key. All it needs is where to find its host; the
+        # pairing code entered on first launch is what actually authorises it.
+        $config['Host']['ConnectTo'] = "http://${HostAddress}:${Port}"
+    }
 
-$configPath = Join-Path $InstallPath 'appsettings.Production.json'
-$config | ConvertTo-Json -Depth 6 | Out-File -FilePath $configPath -Encoding utf8
-Write-Ok "Wrote $configPath"
+    $config | ConvertTo-Json -Depth 6 | Out-File -LiteralPath $configPath -Encoding utf8
+    Write-Ok "Wrote $configPath"
+} else {
+    Write-Ok "Reusing the configuration in $configPath"
+    if (!$isHost) { $HostAddress = ([uri]$existingConfig.Host.ConnectTo).Host }
+}
 
 # --- 4. Firewall ------------------------------------------------------------
 # Only a host needs to accept connections. A till makes outbound calls and should not be
@@ -204,9 +230,12 @@ if ($isHost) {
 }
 
 # --- 6. What to do next -----------------------------------------------------
-$lan = (Get-NetIPAddress -AddressFamily IPv4 |
+if ($isHost) {
+    $lan = (Get-NetIPAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue |
         Where-Object { $_.IPAddress -notlike '127.*' -and $_.IPAddress -notlike '169.254.*' } |
         Select-Object -First 1).IPAddress
+    if (!$lan) { $lan = $env:COMPUTERNAME }
+}
 
 Write-Host "`n  Done.`n" -ForegroundColor Green
 

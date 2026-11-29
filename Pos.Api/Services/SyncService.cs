@@ -89,16 +89,23 @@ public class SyncService : ISyncService
             return results; // standalone host with no cloud configured: nothing to do, not an error
 
         // Money first. If the connection dies halfway through, the shop's sales are already up.
-        foreach (var entityType in new[] { "Order", "Expense", "CashShift", "StockLedgerEntry" })
+        foreach (var entityType in new[] { "Order", "OrderReturn", "Expense", "CashShift", "StockLedgerEntry" })
         {
             ct.ThrowIfCancellationRequested();
             var cursor = await GetCursorAsync(tenantId, entityType);
-            // Older hosts advanced this cursor on creation alone and skipped later payments.
-            if (entityType == "Order" && cursor.SnapshotVersion != "order-payment-v1")
+            // Replay older batches once when a newer wire format can repair historical data.
+            var syncVersion = entityType switch
+            {
+                "Order" => "order-payment-v1",
+                "CashShift" => "closing-corrections-v1",
+                "StockLedgerEntry" => "outlet-balances-v2",
+                _ => null
+            };
+            if (syncVersion != null && cursor.SnapshotVersion != syncVersion)
             {
                 cursor.LastSyncedAt = DateTime.UnixEpoch;
                 cursor.LastSyncedRecordId = null;
-                cursor.SnapshotVersion = "order-payment-v1";
+                cursor.SnapshotVersion = syncVersion;
                 await _db.SaveChangesAsync(ct);
             }
 
@@ -175,26 +182,21 @@ public class SyncService : ISyncService
             if (!response.IsSuccessStatusCode)
                 throw new HttpRequestException($"Cloud returned {(int)response.StatusCode}: {Truncate(body, 300)}");
 
-            // The cloud reports how many it actually accepted, and how many it rejected outright.
-            // Trusting our own count would let a partial accept silently advance the watermark
-            // past records that never landed.
-            var accepted = payload.Count;
-            var rejected = 0;
-            try
-            {
-                using var doc = JsonDocument.Parse(body);
-                if (doc.RootElement.TryGetProperty("accepted", out var acc) && acc.TryGetInt32(out var n))
-                    accepted = n;
-                if (doc.RootElement.TryGetProperty("rejected", out var rej) && rej.TryGetInt32(out var r))
-                    rejected = r;
-            }
-            catch (JsonException) { /* non-JSON 200 — treat as full accept */ }
+            using var acknowledgement = JsonDocument.Parse(body);
+            var reply = acknowledgement.RootElement;
+            if (reply.ValueKind != JsonValueKind.Object ||
+                !reply.TryGetProperty("accepted", out var acceptedValue) || !acceptedValue.TryGetInt32(out var accepted) ||
+                !reply.TryGetProperty("rejected", out var rejectedValue) || !rejectedValue.TryGetInt32(out var rejected) ||
+                accepted < 0 || rejected < 0 || (long)accepted + rejected > payload.Count)
+                throw new JsonException("Head office did not acknowledge the sync batch.");
 
-            // A rejected record is one the cloud cannot store however often it is sent: an unknown
-            // branch, a malformed id. Pinning the watermark at that record would wedge every later
-            // sale behind one bad row forever, so a rejection is settled rather than retried —
-            // and the loss is reported here instead of hiding behind a green tick.
-            var settled = accepted + rejected >= payload.Count;
+            if (entityType == "OrderReturn" && (!reply.TryGetProperty("entityType", out var acknowledgedType) ||
+                acknowledgedType.ValueKind != JsonValueKind.String || acknowledgedType.GetString() != entityType))
+                throw new JsonException("Head office must be upgraded before it can import branch returns.");
+
+            // A malformed or incomplete reply keeps the cursor where it was. Confirmed rejections
+            // are visible in the sync log and do not hold up subsequent batches.
+            var settled = accepted + rejected == payload.Count;
 
             log.RecordsSucceeded = accepted;
             log.RecordsFailed = rejected;
@@ -314,6 +316,32 @@ public class SyncService : ISyncService
                 return (records, page[^1].ChangedAt, rows[^1].Id);
             }
 
+            case "OrderReturn":
+            {
+                var rows = await _db.OrderReturns.IgnoreQueryFilters().AsNoTracking().Include(r => r.Lines)
+                    .Where(r => r.TenantId == tenantId && (r.CreatedAt > after ||
+                        (r.CreatedAt == after && afterId.HasValue && r.Id.CompareTo(afterId.GetValueOrDefault()) > 0)))
+                    .OrderBy(r => r.CreatedAt).ThenBy(r => r.Id).Take(BatchSize).ToListAsync(ct);
+                if (rows.Count == 0) return (new List<object>(), null, null);
+
+                // Older returns predate the saved restock cost. Their original stock ledger is the source.
+                var ids = rows.Select(r => r.Id).ToList();
+                var costs = await _db.StockLedgerEntries.IgnoreQueryFilters().Where(e => e.TenantId == tenantId &&
+                        e.ReferenceType == "OrderReturn" && e.ReferenceId.HasValue && ids.Contains(e.ReferenceId.Value)
+                        && e.MovementType == StockMovementType.SaleReturn)
+                    .GroupBy(e => e.ReferenceId).Select(g => new { Id = g.Key!.Value, Cost = g.Sum(e => e.QuantityChange * e.UnitCostPKR) })
+                    .ToDictionaryAsync(x => x.Id, x => x.Cost, ct);
+                var records = rows.Select(r => (object)new
+                {
+                    r.Id, r.BranchId, r.OrderId, r.ReturnNumber, refundMethod = r.RefundMethod.ToString(),
+                    r.SubTotalRefundedPKR, r.TaxRefundedPKR, r.TotalRefundedPKR,
+                    restockedCostPKR = r.RestockedCostPKR > 0 ? r.RestockedCostPKR : Math.Round(costs.GetValueOrDefault(r.Id), 2),
+                    r.Restocked, r.ExternalRefundReference, r.Reason, r.CreatedBy, r.CreatedAt, r.FiscalInvoiceNumber,
+                    lines = r.Lines.Select(l => new { l.Id, l.OrderItemId, l.Quantity, l.UnitPricePKR, l.TotalPKR })
+                }).ToList();
+                return (records, rows[^1].CreatedAt, rows[^1].Id);
+            }
+
             case "Expense":
             {
                 var rows = await _db.Expenses.IgnoreQueryFilters().AsNoTracking()
@@ -346,26 +374,29 @@ public class SyncService : ISyncService
                     .Select(b => b.Id)
                     .ToListAsync(ct);
 
-                var rows = await _db.CashShifts.IgnoreQueryFilters().AsNoTracking()
-                    .Where(s => branchIds.Contains(s.BranchId)
-                                && s.IsClosed && s.ClosedAt != null && s.ClosedAt > after)
-                    .OrderBy(s => s.ClosedAt).Take(BatchSize).ToListAsync(ct);
-                if (rows.Count == 0) return (new List<object>(), null, null);
+                var page = await _db.CashShifts.IgnoreQueryFilters().AsNoTracking()
+                    .Where(s => branchIds.Contains(s.BranchId) && s.IsClosed && s.ClosedAt != null)
+                    .Select(s => new { Shift = s, ChangedAt = s.ClosingUpdatedAt ?? s.ClosedAt!.Value })
+                    .Where(x => x.ChangedAt > after || (x.ChangedAt == after && afterId.HasValue &&
+                        x.Shift.Id.CompareTo(afterId.GetValueOrDefault()) > 0))
+                    .OrderBy(x => x.ChangedAt).ThenBy(x => x.Shift.Id).Take(BatchSize).ToListAsync(ct);
+                if (page.Count == 0) return (new List<object>(), null, null);
 
-                var records = rows.Select(s => (object)new
+                var records = page.Select(x => x.Shift).Select(s => (object)new
                 {
-                    s.Id, s.BranchId, s.TerminalId, s.TerminalName, s.CashierName, s.OpenedAt, s.ClosedAt,
+                    s.Id, s.BranchId, s.TerminalId, s.TerminalName, s.CashierName, s.OpenedAt, s.ClosedAt, s.ClosingUpdatedAt,
                     s.OpeningFloatPKR, s.CashSalesPKR, s.CashReceivedPKR, s.CashPaidOutPKR,
                     s.ExpectedCashPKR, s.ActualCashCountedPKR, s.VariancePKR, s.Notes
                 }).ToList();
-                return (records, rows[^1].ClosedAt, rows[^1].Id);
+                return (records, page[^1].ChangedAt, page[^1].Shift.Id);
             }
 
             case "StockLedgerEntry":
             {
                 var rows = await _db.StockLedgerEntries.IgnoreQueryFilters().AsNoTracking()
-                    .Where(s => s.TenantId == tenantId && s.CreatedAt > after)
-                    .OrderBy(s => s.CreatedAt).Take(BatchSize).ToListAsync(ct);
+                    .Where(s => s.TenantId == tenantId && (s.CreatedAt > after ||
+                        (s.CreatedAt == after && afterId.HasValue && s.Id.CompareTo(afterId.GetValueOrDefault()) > 0)))
+                    .OrderBy(s => s.CreatedAt).ThenBy(s => s.Id).Take(BatchSize).ToListAsync(ct);
                 if (rows.Count == 0) return (new List<object>(), null, null);
 
                 var records = rows.Select(s => (object)new
@@ -541,8 +572,11 @@ public class SyncService : ISyncService
                 applied.Applied ? applied.ProductsWritten : 0, applied.Applied,
                 applied.Applied ? applied.ReasonSummary : applied.SkippedBecause);
         }
-        catch (Exception ex)
+        catch (Exception ex) when (!ct.IsCancellationRequested)
         {
+            // The mirror rolled back. Discard its pending inserts before saving the failure log.
+            _db.ChangeTracker.Clear();
+            cursor = await GetCursorAsync(tenantId, "Catalog");
             _db.SyncLogs.Add(new SyncLog
             {
                 TenantId = tenantId, HostIdentifier = BusinessId,
@@ -592,8 +626,18 @@ public class SyncService : ISyncService
 
         cursor = new SyncCursor { TenantId = tenantId, EntityType = entityType };
         _db.SyncCursors.Add(cursor);
-        await _db.SaveChangesAsync();
-        return cursor;
+        try
+        {
+            await _db.SaveChangesAsync();
+            return cursor;
+        }
+        catch (DbUpdateException ex) when (ex.InnerException is Npgsql.PostgresException { SqlState: Npgsql.PostgresErrorCodes.UniqueViolation })
+        {
+            // The setup request and the background worker can both start the first pull.
+            _db.Entry(cursor).State = EntityState.Detached;
+            return await _db.SyncCursors.IgnoreQueryFilters()
+                .SingleAsync(c => c.TenantId == tenantId && c.EntityType == entityType);
+        }
     }
 
     private static string Truncate(string s, int max) => s.Length <= max ? s : s[..max];

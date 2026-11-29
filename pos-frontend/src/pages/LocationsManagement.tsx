@@ -54,6 +54,7 @@ interface LocationForm {
   address: string;
   phone: string;
   taxRegion: string;
+  timeZoneId: string;
   canSell: boolean;
   holdsStock: boolean;
   companyId: string;
@@ -237,6 +238,7 @@ export const LocationsManagement: React.FC = () => {
       address: '',
       phone: '',
       taxRegion: '',
+      timeZoneId: '',
       canSell: type === 'Branch',
       holdsStock: true,
       companyId: defaultCompanyId,
@@ -255,6 +257,7 @@ export const LocationsManagement: React.FC = () => {
       address: b.address ?? '',
       phone: b.phone ?? '',
       taxRegion: b.regionCode ?? '',
+      timeZoneId: b.timeZoneId ?? '',
       canSell: b.canSell !== false,
       holdsStock: b.holdsStock !== false,
       companyId: b.companyId ?? defaultCompanyId,
@@ -283,6 +286,7 @@ export const LocationsManagement: React.FC = () => {
           address: f.address,
           phone: f.phone,
           regionCode: f.taxRegion || '',
+          timeZoneId: f.timeZoneId,
           locationType: f.type,
           canSell: sells,
           holdsStock: keepsStock,
@@ -302,6 +306,7 @@ export const LocationsManagement: React.FC = () => {
           address: f.address.trim() || undefined,
           phone: f.phone.trim() || undefined,
           stateCode: f.taxRegion || undefined,
+          timeZoneId: f.timeZoneId || undefined,
           locationType: f.type === 'Warehouse' ? 'Warehouse' : 'Branch',
           canSell: sells,
           holdsStock: keepsStock,
@@ -652,6 +657,16 @@ export const LocationsManagement: React.FC = () => {
                         <div>
                           <label className={labelClass}>Phone</label>
                           <input className={inputClass} value={locationForm.phone} onChange={e => setLocationForm({ ...locationForm, phone: e.target.value })} />
+                        </div>
+                        <div>
+                          <label htmlFor="location-time-zone" className={labelClass}>Reporting time zone</label>
+                          <input id="location-time-zone" className={inputClass} list="cashly-time-zones"
+                            value={locationForm.timeZoneId} placeholder="Use country default"
+                            onChange={e => setLocationForm({ ...locationForm, timeZoneId: e.target.value })} />
+                          <datalist id="cashly-time-zones">
+                            {typeof Intl.supportedValuesOf === 'function' && Intl.supportedValuesOf('timeZone').map(zone => <option key={zone} value={zone} />)}
+                          </datalist>
+                          <p className="mt-1 text-[11px] text-slate-500">Sets the date for this location's closing and daily sales reports.</p>
                         </div>
                         {jurisdictions.length > 0 && (
                           <div>

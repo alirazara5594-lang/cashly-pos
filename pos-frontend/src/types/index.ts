@@ -775,6 +775,7 @@ export interface Order {
 
   /** Money given back through returns so far. The sale itself is never edited. */
   refundedPKR?: number;
+  hostReportedStockCostPKR?: number | null;
 
   /** The tax by rate, for the receipt (worked out item by item). */
   taxLines?: TaxLine[];
@@ -824,6 +825,7 @@ export type LocationType = 'Branch' | 'HeadOffice' | 'Warehouse';
 export interface Branch {
   id: string;
   tenantId: string;
+  timeZoneId?: string | null;
   name: string;
   code: string;
   address: string;
@@ -1045,6 +1047,7 @@ export interface BranchStockItem {
 }
 
 export interface ZReportSummary {
+  timeZoneId?: string;
   period: string;
   shiftId?: string;
   /** How many locations the figures cover. */

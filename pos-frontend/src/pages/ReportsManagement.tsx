@@ -97,8 +97,9 @@ export const ReportsManagement: React.FC = () => {
   const [reportError, setReportError] = useState<string | null>(null);
   const [reportNeedsUpgrade, setReportNeedsUpgrade] = useState(false);
 
-  const reportDate = selectedDate || (activeTab === 'cashSales' ? cashSalesReport?.date :
-    activeTab === 'cardSales' ? cardSalesReport?.date : zReport?.period) || '';
+  const dailyReport = activeTab === 'cashSales' ? cashSalesReport : activeTab === 'cardSales' ? cardSalesReport : zReport;
+  const usesReportDate = ['zreport', 'cashTally', 'cashSales', 'cardSales'].includes(activeTab);
+  const reportDate = selectedDate || dailyReport?.date || dailyReport?.period || '';
 
   const latestReport = useRef(0);
   const loadReportData = async () => {
@@ -289,15 +290,17 @@ export const ReportsManagement: React.FC = () => {
                 allLabel={atHeadOffice ? 'All outlets' : 'Whole business'}
               />
             )}
-            {activeTab === 'zreport' ? (
+            {usesReportDate ? (
               <div className="flex items-center gap-2">
-                <span className="text-xs text-slate-500 font-semibold">Shift Date:</span>
+                <label htmlFor="report-business-date" className="text-xs text-slate-500 font-semibold">Business date</label>
                 <input
                   type="date"
+                  id="report-business-date"
                   value={reportDate}
                   onChange={(e) => setSelectedDate(e.target.value)}
                   className="px-3 py-1.5 bg-slate-50 border border-slate-200 rounded-xl text-xs font-bold text-teal-600 focus:border-teal-500 focus:ring-2 focus:ring-teal-500/20 focus:outline-none"
                 />
+                {dailyReport?.timeZoneId && <span className="text-xs text-slate-500">{dailyReport.timeZoneId}</span>}
               </div>
             ) : (
               <div className="flex items-center gap-2">

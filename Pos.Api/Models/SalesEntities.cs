@@ -32,6 +32,9 @@ public class OrderReturn
     public decimal SubTotalRefundedPKR { get; set; }
     public decimal TaxRefundedPKR { get; set; }
     public decimal TotalRefundedPKR { get; set; }
+    public decimal RestockedCostPKR { get; set; }
+    public bool JournalPending { get; set; }
+    public DateTime? JournalRetryAt { get; set; }
 
     /// <summary>Whether the goods went back into stock (false for damaged or opened goods).</summary>
     public bool Restocked { get; set; } = true;

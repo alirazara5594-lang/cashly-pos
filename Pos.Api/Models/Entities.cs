@@ -300,6 +300,7 @@ public class Branch
     /// client reads it; set both through Program.cs ApplyLocationType, never one alone.
     /// </summary>
     public bool IsHeadOffice { get; set; } = false;
+    public string? TimeZoneId { get; set; }
     public string? RegionCode { get; set; } // e.g. PK-PB, PK-SD, PK-KP, PK-BA, PK-ICT — resolves provincial tax jurisdiction
 
     /// <summary>What this location is — see Models/OrganizationEntities.cs.</summary>
@@ -844,6 +845,7 @@ public class CashShift
     public string CashierName { get; set; } = string.Empty;
     public DateTime OpenedAt { get; set; } = DateTime.UtcNow;
     public DateTime? ClosedAt { get; set; }
+    public DateTime? ClosingUpdatedAt { get; set; }
     public decimal OpeningFloatPKR { get; set; }
     public decimal CashSalesPKR { get; set; }
     public decimal CashReceivedPKR { get; set; } // Cash received from owner/personal
@@ -1315,6 +1317,7 @@ public class StockLedgerEntry
     public Guid BranchId { get; set; }
     public Guid? IngredientId { get; set; }
     public Ingredient? Ingredient { get; set; }
+    public bool ReceivedFromOutlet { get; set; }
     public Guid? ProductId { get; set; }
     public Product? Product { get; set; }
     public StockMovementType MovementType { get; set; }

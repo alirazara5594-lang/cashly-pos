@@ -200,6 +200,12 @@ public class CatalogMirror
     public async Task<CatalogApplyResult> ApplyAsync(
         Guid tenantId, Guid? branchId, CatalogSnapshot snapshot, CancellationToken ct = default)
     {
+        // Enrollment and the background worker can pull the first menu at the same time.
+        // Read and apply each tenant's snapshot under the same transaction.
+        await using var tx = await _db.Database.BeginTransactionAsync(ct);
+        if (_db.Database.IsNpgsql())
+            await _db.Database.ExecuteSqlInterpolatedAsync(
+                $"SELECT pg_advisory_xact_lock(hashtextextended({tenantId.ToString()}, 73570215))", ct);
         var settings = await _db.TenantSettings.IgnoreQueryFilters()
             .FirstOrDefaultAsync(s => s.TenantId == tenantId, ct);
 
@@ -495,18 +501,10 @@ public class CatalogMirror
                     _db.BranchProductPrices.Remove(local);
         }
 
-        if (rebases.Count == 0)
-        {
-            await _db.SaveChangesAsync(ct);
-        }
-        else
-        {
-            await using var tx = await _db.Database.BeginTransactionAsync(ct);
-            foreach (var (productId, factor, nowPacked) in rebases)
-                await MedicinePacking.RebaseStockAsync(_db, productId, factor, nowPacked);
-            await _db.SaveChangesAsync(ct);
-            await tx.CommitAsync(ct);
-        }
+        foreach (var (productId, factor, nowPacked) in rebases)
+            await MedicinePacking.RebaseStockAsync(_db, productId, factor, nowPacked);
+        await _db.SaveChangesAsync(ct);
+        await tx.CommitAsync(ct);
 
         return new CatalogApplyResult(true, null, categoriesWritten, productsWritten,
             productsRetired, pricesWritten, reasons);

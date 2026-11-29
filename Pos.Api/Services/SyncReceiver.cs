@@ -34,7 +34,7 @@ namespace Pos.Api.Services;
 // ============================================================
 
 /// <summary>Outcome of one pushed batch. Counts are per record, not per entity.</summary>
-public sealed record SyncBatchResult(int NewRecords, int Duplicates, int Rejected, IReadOnlyList<string> Reasons)
+public sealed record SyncBatchResult(int NewRecords, int Duplicates, int Rejected, IReadOnlyList<string> Reasons, int Deferred = 0)
 {
     /// <summary>Records the cloud now holds — new plus already-had. What the host's watermark counts on.</summary>
     public int Accepted => NewRecords + Duplicates;
@@ -65,16 +65,25 @@ public class SyncReceiver : ISyncReceiver
     {
         if (records.Count == 0) return new SyncBatchResult(0, 0, 0, Array.Empty<string>());
 
-        return (entityType ?? "Unknown") switch
+        // Two outlets can upload simultaneously. Serialize each tenant's imports so receipt
+        // numbers and replay checks see the other outlet's committed batch.
+        await using var tx = _db.Database.IsNpgsql() ? await _db.Database.BeginTransactionAsync(ct) : null;
+        if (tx != null)
+            await _db.Database.ExecuteSqlInterpolatedAsync(
+                $"SELECT pg_advisory_xact_lock(hashtextextended({tenantId.ToString()}, 73570216))", ct);
+        var result = (entityType ?? "Unknown") switch
         {
             "Order" => await ReceiveOrdersAsync(tenantId, records, ct),
             "Expense" => await ReceiveExpensesAsync(tenantId, records, ct),
+            "OrderReturn" => await ReceiveReturnsAsync(tenantId, records, ct),
             "CashShift" => await ReceiveCashShiftsAsync(tenantId, records, ct),
             "StockLedgerEntry" => await ReceiveStockLedgerAsync(tenantId, records, ct),
             // An entity type this build does not understand yet is ACCEPTED, not rejected. A newer
             // host must never wedge retrying a batch this cloud has no table for.
             _ => new SyncBatchResult(records.Count, 0, 0, Array.Empty<string>())
         };
+        if (tx != null) await tx.CommitAsync(ct);
+        return result;
     }
 
     // ============================================================
@@ -292,6 +301,122 @@ public class SyncReceiver : ISyncReceiver
 
     // ============================================================
     // EXPENSES
+    private async Task<SyncBatchResult> ReceiveReturnsAsync(
+        Guid tenantId, IReadOnlyList<Dictionary<string, JsonElement>> records, CancellationToken ct)
+    {
+        var branches = await ValidBranchesAsync(tenantId, records, ct);
+        var ids = CollectGuids(records, "id");
+        var orderIds = CollectGuids(records, "orderId");
+        var orders = await _db.Orders.IgnoreQueryFilters().Include(o => o.Items)
+            .Where(o => o.TenantId == tenantId && orderIds.Contains(o.Id)).ToDictionaryAsync(o => o.Id, ct);
+        var returned = await _db.OrderReturns.IgnoreQueryFilters().Where(r => r.TenantId == tenantId && orderIds.Contains(r.OrderId))
+            .Select(r => new { r.OrderId, r.TotalRefundedPKR }).ToListAsync(ct);
+        var totals = returned.GroupBy(r => r.OrderId).ToDictionary(g => g.Key, g => g.Sum(r => r.TotalRefundedPKR));
+        var quantities = await _db.OrderReturnLines.IgnoreQueryFilters()
+            .Where(l => l.OrderReturn!.TenantId == tenantId && orderIds.Contains(l.OrderReturn.OrderId))
+            .GroupBy(l => l.OrderItemId).Select(g => new { Id = g.Key, Units = g.Sum(l => l.Quantity) })
+            .ToDictionaryAsync(x => x.Id, x => x.Units, ct);
+        var existing = await _db.OrderReturns.IgnoreQueryFilters().Where(r => ids.Contains(r.Id))
+            .ToDictionaryAsync(r => r.Id, ct);
+        var numbers = records.Select(r => Str(r, "returnNumber")).Where(n => n != null).ToHashSet();
+        var taken = (await _db.OrderReturns.IgnoreQueryFilters()
+            .Where(r => r.TenantId == tenantId && numbers.Contains(r.ReturnNumber))
+            .Select(r => r.ReturnNumber).ToListAsync(ct)).ToHashSet();
+        var added = 0;
+        var duplicates = 0;
+        var rejected = 0;
+        var deferred = 0;
+        var reasons = new List<string>();
+
+        foreach (var rec in records)
+        {
+            if (GuidOf(rec, "id") is not Guid id || GuidOf(rec, "orderId") is not Guid orderId ||
+                GuidOf(rec, "branchId") is not Guid branchId || !branches.Contains(branchId))
+            {
+                rejected++;
+                reasons.Add("A return had invalid identifiers or an unrelated outlet.");
+                continue;
+            }
+            if (existing.TryGetValue(id, out var previous))
+            {
+                if (previous.TenantId != tenantId || previous.BranchId != branchId || previous.OrderId != orderId)
+                {
+                    rejected++;
+                    reasons.Add($"{id}: return identity belongs to another sale.");
+                    continue;
+                }
+                previous.FiscalInvoiceNumber ??= Str(rec, "fiscalInvoiceNumber");
+                duplicates++;
+                continue;
+            }
+            if (!orders.TryGetValue(orderId, out var order) || !order.IsPaid)
+            {
+                deferred++;
+                reasons.Add($"{id}: waiting for its paid sale.");
+                continue;
+            }
+
+            var net = Dec(rec, "subTotalRefundedPKR");
+            var tax = Dec(rec, "taxRefundedPKR");
+            var total = Dec(rec, "totalRefundedPKR");
+            var refunded = totals.GetValueOrDefault(orderId);
+            if (order.BranchId != branchId || order.Status == OrderStatus.Cancelled ||
+                total <= 0 || net < 0 || tax < 0 || net + tax != total || refunded + total > order.TotalPKR ||
+                Date(rec, "createdAt") is not DateTime time)
+            {
+                rejected++;
+                reasons.Add($"{id}: invalid return amount, date or original sale.");
+                continue;
+            }
+
+            var ret = new OrderReturn
+            {
+                Id = id, TenantId = tenantId, BranchId = branchId, OrderId = orderId,
+                RefundMethod = EnumOf(rec, "refundMethod", PaymentMethod.Cash),
+                SubTotalRefundedPKR = net, TaxRefundedPKR = tax, TotalRefundedPKR = total,
+                RestockedCostPKR = Math.Max(0, Dec(rec, "restockedCostPKR")), Restocked = Bool(rec, "restocked"),
+                ExternalRefundReference = Str(rec, "externalRefundReference"), Reason = Str(rec, "reason"),
+                CreatedAt = time, CreatedBy = Str(rec, "createdBy") ?? "Outlet",
+                FiscalInvoiceNumber = Str(rec, "fiscalInvoiceNumber"), JournalPending = true
+            };
+            var lines = Arr(rec, "lines");
+            foreach (var line in lines)
+            {
+                var item = order.Items.FirstOrDefault(i => i.Id == GuidOf(line, "orderItemId"));
+                var quantity = Dec(line, "quantity");
+                if (item == null || quantity < 1 || quantity > item.Quantity - quantities.GetValueOrDefault(item.Id) || quantity != Math.Floor(quantity)) continue;
+                ret.Lines.Add(new OrderReturnLine
+                {
+                    Id = GuidOf(line, "id") ?? Guid.NewGuid(), OrderItemId = item.Id, ProductId = item.ProductId,
+                    ProductName = item.ProductName, Quantity = (int)quantity, UnitPricePKR = Dec(line, "unitPricePKR"),
+                    TotalPKR = Dec(line, "totalPKR")
+                });
+            }
+            if (ret.Lines.Count == 0 || ret.Lines.Count != lines.Count ||
+                ret.Lines.Select(l => l.OrderItemId).Distinct().Count() != ret.Lines.Count ||
+                ret.Lines.Select(l => l.Id).Distinct().Count() != ret.Lines.Count)
+            {
+                rejected++;
+                reasons.Add($"{id}: return lines do not match the sale.");
+                continue;
+            }
+
+            var number = Str(rec, "returnNumber");
+            ret.ReturnNumber = !string.IsNullOrWhiteSpace(number) && taken.Add(number)
+                ? number : $"{number ?? "RET"}-{id:N}";
+            foreach (var line in ret.Lines)
+                quantities[line.OrderItemId] = quantities.GetValueOrDefault(line.OrderItemId) + line.Quantity;
+            totals[orderId] = refunded + total;
+            order.RefundedPKR = Math.Max(order.RefundedPKR, totals[orderId]);
+            _db.OrderReturns.Add(ret);
+            existing.Add(ret.Id, ret);
+            added++;
+        }
+
+        await SaveAsync(ct);
+        return new SyncBatchResult(added, duplicates, rejected, reasons, deferred);
+    }
+
     // ============================================================
 
     private async Task<SyncBatchResult> ReceiveExpensesAsync(
@@ -367,45 +492,53 @@ public class SyncReceiver : ISyncReceiver
         var reasons = new List<string>();
 
         var ids = CollectGuids(records, "id");
-        var existingIds = await ExistingIdsAsync(_db.CashShifts.IgnoreQueryFilters().Select(s => s.Id), ids, ct);
+        var shifts = await _db.CashShifts.IgnoreQueryFilters().Where(s => ids.Contains(s.Id))
+            .ToDictionaryAsync(s => s.Id, ct);
         var branchSet = await ValidBranchesAsync(tenantId, records, ct);
 
         foreach (var rec in records)
         {
             var id = GuidOf(rec, "id");
             if (id == null) { reasons.Add("cash shift with no id"); continue; }
-            if (existingIds.Contains(id.Value)) { duplicates++; continue; }
-
             // CashShift carries no TenantId of its own — the branch is its only claim on a
             // business, so the branch is what gets checked.
             var branchId = GuidOf(rec, "branchId");
             if (branchId == null || !branchSet.Contains(branchId.Value))
             { reasons.Add($"{id}: branch not in this business"); continue; }
 
-            _db.CashShifts.Add(new CashShift
+            var closedAt = Date(rec, "closedAt");
+            if (closedAt == null) { reasons.Add($"{id}: missing drawer close time"); continue; }
+            var revisedAt = Date(rec, "closingUpdatedAt") ?? closedAt;
+            if (shifts.TryGetValue(id.Value, out var shift))
             {
-                Id = id.Value,
-                BranchId = branchId.Value,
-                TerminalName = Str(rec, "terminalName") ?? string.Empty,
-                TerminalId = GuidOf(rec, "terminalId"),
-                CashierName = Str(rec, "cashierName") ?? string.Empty,
-                OpenedAt = Date(rec, "openedAt") ?? DateTime.UtcNow,
-                ClosedAt = Date(rec, "closedAt"),
-                OpeningFloatPKR = Dec(rec, "openingFloatPKR"),
-                CashSalesPKR = Dec(rec, "cashSalesPKR"),
-                CashReceivedPKR = Dec(rec, "cashReceivedPKR"),
-                CashPaidOutPKR = Dec(rec, "cashPaidOutPKR"),
-                ExpectedCashPKR = Dec(rec, "expectedCashPKR"),
-                ActualCashCountedPKR = Dec(rec, "actualCashCountedPKR"),
-                VariancePKR = Dec(rec, "variancePKR"),
-                Notes = Str(rec, "notes"),
-                // The host only ever pushes closed shifts: an open drawer's numbers are still
-                // moving, and half-counted cash at head office is wrong by design.
-                IsClosed = true
-            });
+                if (shift.BranchId != branchId || !shift.IsClosed)
+                { reasons.Add($"{id}: cash shift belongs to another drawer"); continue; }
+                duplicates++;
+                if (shift.ClosingUpdatedAt is DateTime lastRevision && revisedAt <= lastRevision) continue;
+            }
+            else
+            {
+                shift = new CashShift
+                {
+                    Id = id.Value, BranchId = branchId.Value, TerminalId = GuidOf(rec, "terminalId"),
+                    TerminalName = Str(rec, "terminalName") ?? string.Empty,
+                    CashierName = Str(rec, "cashierName") ?? string.Empty,
+                    OpenedAt = Date(rec, "openedAt") ?? closedAt.Value, ClosedAt = closedAt, IsClosed = true
+                };
+                shifts.Add(shift.Id, shift);
+                _db.CashShifts.Add(shift);
+                added++;
+            }
 
-            existingIds.Add(id.Value);
-            added++;
+            shift.ClosingUpdatedAt = revisedAt;
+            shift.OpeningFloatPKR = Dec(rec, "openingFloatPKR");
+            shift.CashSalesPKR = Dec(rec, "cashSalesPKR");
+            shift.CashReceivedPKR = Dec(rec, "cashReceivedPKR");
+            shift.CashPaidOutPKR = Dec(rec, "cashPaidOutPKR");
+            shift.ExpectedCashPKR = Dec(rec, "expectedCashPKR");
+            shift.ActualCashCountedPKR = Dec(rec, "actualCashCountedPKR");
+            shift.VariancePKR = Dec(rec, "variancePKR");
+            shift.Notes = Str(rec, "notes");
         }
 
         await SaveAsync(ct);
@@ -424,7 +557,11 @@ public class SyncReceiver : ISyncReceiver
         var reasons = new List<string>();
 
         var ids = CollectGuids(records, "id");
+        var existing = await _db.StockLedgerEntries.IgnoreQueryFilters().Where(s => ids.Contains(s.Id) && s.TenantId == tenantId)
+            .ToDictionaryAsync(s => s.Id, ct);
         var existingIds = await ExistingIdsAsync(_db.StockLedgerEntries.IgnoreQueryFilters().Select(s => s.Id), ids, ct);
+        var productIds = CollectGuids(records, "productId");
+        var productSet = await MatchingProductIdsAsync(tenantId, productIds, ct);
         var branchSet = await ValidBranchesAsync(tenantId, records, ct);
         var ingredientSet = await ValidIngredientsAsync(
             tenantId, records.Select(r => GuidOf(r, "ingredientId")), ct);
@@ -433,13 +570,28 @@ public class SyncReceiver : ISyncReceiver
         {
             var id = GuidOf(rec, "id");
             if (id == null) { reasons.Add("stock entry with no id"); continue; }
-            if (existingIds.Contains(id.Value)) { duplicates++; continue; }
 
             var branchId = GuidOf(rec, "branchId");
             if (branchId == null || !branchSet.Contains(branchId.Value))
             { reasons.Add($"{id}: branch not in this business"); continue; }
 
+            var rawProductId = GuidOf(rec, "productId");
+            var productId = rawProductId.HasValue && productSet.Contains(rawProductId.Value) ? rawProductId : null;
+            if (existingIds.Contains(id.Value))
+            {
+                if (existing.TryGetValue(id.Value, out var movement) && movement.BranchId == branchId)
+                {
+                    if (productId != null && movement.ProductId == null && movement.IngredientId == null)
+                        movement.ProductId = productId;
+                    if (movement.ProductId == productId && productId != null && movement.BalanceAfter == Dec(rec, "balanceAfter"))
+                        movement.ReceivedFromOutlet = true;
+                }
+                duplicates++;
+                continue;
+            }
+
             var ingredientId = GuidOf(rec, "ingredientId");
+            if (ingredientId != null) productId = null;
             var notes = Str(rec, "notes");
             if (ingredientId != null && !ingredientSet.Contains(ingredientId.Value))
             {
@@ -451,12 +603,15 @@ public class SyncReceiver : ISyncReceiver
                 ingredientId = null;
             }
 
+            if (rawProductId.HasValue && productId == null && ingredientId == null)
+                notes = $"{notes} [sync: product {rawProductId.Value} unknown]".Trim();
+
             _db.StockLedgerEntries.Add(new StockLedgerEntry
             {
                 Id = id.Value,
                 TenantId = tenantId,
                 BranchId = branchId.Value,
-                IngredientId = ingredientId,
+                IngredientId = ingredientId, ProductId = productId, ReceivedFromOutlet = true,
                 MovementType = EnumOf(rec, "movementType", StockMovementType.Adjustment),
                 QuantityChange = Dec(rec, "quantityChange"),
                 UnitCostPKR = Dec(rec, "unitCostPKR"),

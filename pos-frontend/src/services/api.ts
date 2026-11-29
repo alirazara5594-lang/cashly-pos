@@ -579,6 +579,7 @@ export const posApi = {
     return res.data;
   },
   updateBranch: async (id: string, data: {
+    timeZoneId?: string;
     name?: string;
     city?: string;
     address?: string;
@@ -599,6 +600,7 @@ export const posApi = {
   },
   /** Add a selling branch or a warehouse (the head office is set up with enableHeadOffice). */
   createBranch: async (data: {
+    timeZoneId?: string;
     name: string;
     code?: string;
     city?: string;
@@ -1141,6 +1143,13 @@ export const posApi = {
   },
 
   // Inventory Management
+  getOutletStockReconciliation: async (branchId: string, search: string, page: number) => {
+    const result = await api.get<{
+      rows: { productId: string; productName: string; sku: string; reportedQuantity: number | null; reportedAt: string | null; recordedQuantity: number | null }[];
+      hasNext: boolean;
+    }>('/api/inventory/outlet-reconciliation', { params: { branchId, search, page } });
+    return result.data;
+  },
   getInventory: async (branchId: string) => {
     const res = await api.get<BranchStockItem[]>('/api/inventory', { params: { branchId } });
     return res.data;

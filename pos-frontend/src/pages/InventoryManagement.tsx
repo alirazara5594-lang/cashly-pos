@@ -21,6 +21,7 @@ import { posApi, getApiErrorMessage } from '../services/api';
 import { usePosStore } from '../store/posStore';
 import { useSector } from '../hooks/useSector';
 import { useBusinessShape } from '../hooks/useBusinessShape';
+import { OutletStockReconciliation } from '../components/OutletStockReconciliation';
 import { daysUntil, formatDay, expiryChip, today, thisMonth, expiryToIso, expiryPassed } from '../utils/expiry';
 import { formatPacked } from '../utils/medicine';
 import type { BranchStockItem, RawIngredient, IngredientMasterRow, StockBatch } from '../types';
@@ -29,8 +30,9 @@ export const InventoryManagement: React.FC = () => {
   const { selectedBranch, selectedTenant } = usePosStore();
   const location = useLocation();
   const navigate = useNavigate();
+  const [showReconciliation, setShowReconciliation] = useState(false);
   // Several locations share one ingredient list; an outlet under a head office asks it for stock.
-  const { severalLocations: isMultiBranchChain, hasHeadOffice, atHeadOffice } = useBusinessShape();
+  const { severalLocations: isMultiBranchChain, hasHeadOffice, atHeadOffice, outlets } = useBusinessShape();
 
   // Ingredients are what recipes consume, so only a business with recipes has them; a shop or a
   // pharmacy opens straight on the stock it sells (hooks/useSector.ts).
@@ -414,6 +416,12 @@ export const InventoryManagement: React.FC = () => {
             </div>
           </div>
         </div>
+
+        {atHeadOffice && <section className="rounded-2xl border border-slate-200 bg-white">
+          <button aria-expanded={showReconciliation} onClick={() => setShowReconciliation(open => !open)}
+            className="w-full p-4 text-left text-sm font-bold text-slate-900">Outlet stock reconciliation</button>
+          {showReconciliation && <OutletStockReconciliation outlets={outlets} />}
+        </section>}
 
         {/* Success Alert Banner */}
         {actionSuccess && (

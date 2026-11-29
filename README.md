@@ -89,6 +89,45 @@ Frontend will be at http://localhost:5173
 
 ---
 
+## Recover an outlet host
+
+Back up the outlet's PostgreSQL database with [cashly-database.ps1](deploy/cashly-database.ps1).
+It produces an archive and a SHA-256 checksum. Keep both in protected storage separate from the
+outlet computer. Run the backup regularly, with a frequency that matches the amount of local
+sales the business can afford to lose. Keep the original Cashly configuration and its signing key
+in your secret store. The same key is needed to decrypt the saved HQ connection and retain staff
+PIN lookup and two-step sign-in. Keep site media and externally stored documents with the
+site's other recovery files.
+
+```powershell
+.\deploy\cashly-database.ps1 -Backup -Database cashly_pos_db -Archive 'E:\Recovery\east-branch.dump' -PostgresUser cashly_backup
+.\deploy\cashly-database.ps1 -Restore -Database cashly_restored -Archive 'E:\Recovery\east-branch.dump' -PostgresUser postgres
+```
+
+On a replacement computer, restore into a new empty database using the script's Restore mode.
+Point the same Cashly release at that database with the original signing key, then start the
+new host after retiring the previous one. Confirm the outlet inventory, last closed drawer, local
+sales and HQ sync before serving customers. Terminals should use the replacement host address or
+its existing DNS name. Unsynced browser receipts remain on their original terminals. Reconnect
+those browsers and confirm every queued receipt reaches the replacement host.
+
+The Windows installer reuses the site's saved configuration during a routine rerun. Use
+`-Reconfigure` when deliberately changing the role or connection settings.
+
+## Reconcile outlets at head office
+
+Update HQ before updating linked outlet hosts. An outlet keeps its refund batch queued until HQ
+acknowledges it. Once imported, a refund affects the day's net sales and accounting. Record new
+refunds at the outlet that made the sale and review the synced history from HQ.
+
+In Inventory, open **Outlet stock reconciliation** and select an outlet. Compare the outlet's
+last reported ledger balance with the stock recorded at HQ. The report shows when the outlet
+recorded the movement. Follow up on differences at the location that owns the stock count.
+
+Set **Reporting time zone** in Locations to the outlet's time zone. The location's daily reports
+use that time zone. The consolidated report uses the head office time zone, with the country
+default as a fallback. An enrolled outlet applies changes on its next sync.
+
 ## Environment Variables
 
 See `.env.example` for the full list. Important ones:

@@ -122,7 +122,7 @@ export const ReturnsManagement: React.FC = () => {
     setQuantities(prev => ({ ...prev, [orderItemId]: Math.max(0, Math.min(max, Math.floor(value) || 0)) }));
 
   const submit = async () => {
-    if (!selected || itemsChosen === 0 || (externalRefund && !refundReference.trim())) return;
+    if (!selected || selectedOrder?.hostReportedStockCostPKR != null || itemsChosen === 0 || (externalRefund && !refundReference.trim())) return;
     setSaving(true);
     setMessage(null);
     try {
@@ -259,6 +259,9 @@ export const ReturnsManagement: React.FC = () => {
                   </button>
                 </div>
 
+                {selectedOrder.hostReportedStockCostPKR != null && <p className="rounded-lg bg-teal-50 p-3 text-xs text-teal-800">
+                  Record any new refund at the original outlet. Its refund history syncs here.
+                </p>}
                 <table className="w-full text-xs">
                   <thead>
                     <tr className="text-left text-[10px] uppercase tracking-wider text-slate-500 border-b border-slate-200">
@@ -281,7 +284,7 @@ export const ReturnsManagement: React.FC = () => {
                             type="number"
                             min={0}
                             max={l.returnableQuantity}
-                            disabled={l.returnableQuantity <= 0}
+                            disabled={l.returnableQuantity <= 0 || selectedOrder.hostReportedStockCostPKR != null}
                             value={quantities[l.orderItemId] ?? 0}
                             onChange={(e) => setQuantity(l.orderItemId, Number(e.target.value), l.returnableQuantity)}
                             className="w-16 px-2 py-1 bg-slate-50 border border-slate-200 rounded-lg text-right font-mono disabled:opacity-40 focus:outline-none focus:border-teal-500"
@@ -292,6 +295,7 @@ export const ReturnsManagement: React.FC = () => {
                   </tbody>
                 </table>
 
+                {selectedOrder.hostReportedStockCostPKR == null && <>
                 <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
                   <div>
                     <label className="block text-[10px] font-semibold text-slate-500 uppercase tracking-wider mb-1">Refund by</label>
@@ -340,6 +344,8 @@ export const ReturnsManagement: React.FC = () => {
                     {saving ? 'Recording…' : 'Record return'}
                   </button>
                 </div>
+
+                </>}
 
                 {selected.returns.length > 0 && (
                   <div className="text-[11px] text-slate-500 space-y-0.5">
