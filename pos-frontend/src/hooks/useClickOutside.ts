@@ -1,4 +1,4 @@
-import { useEffect, useRef, type RefObject } from 'react';
+import { useEffect, useEffectEvent, type RefObject } from 'react';
 
 /**
  * Dismisses dropdowns/popovers when a press lands outside `ref`.
@@ -8,21 +8,19 @@ import { useEffect, useRef, type RefObject } from 'react';
  * button's own toggle still works (mousedown-outside would otherwise close the
  * panel a millisecond before the click handler re-opens it).
  *
- * The listener is only mounted while `active` is true, and the callback is
- * kept in a ref so callers may pass an inline arrow without re-binding.
+ * The listener is mounted while active. It invokes the latest callback without rebinding.
  */
 export function useClickOutside(
   ref: RefObject<HTMLElement | null>,
   onOutside: () => void,
   active = true
 ) {
-  const cb = useRef(onOutside);
-  cb.current = onOutside;
+  const dismiss = useEffectEvent(onOutside);
 
   useEffect(() => {
     if (!active) return;
     const handler = (e: MouseEvent | TouchEvent) => {
-      if (ref.current && !ref.current.contains(e.target as Node)) cb.current();
+      if (ref.current && e.target instanceof Node && !ref.current.contains(e.target)) dismiss();
     };
     document.addEventListener('mousedown', handler);
     document.addEventListener('touchstart', handler);

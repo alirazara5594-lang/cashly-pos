@@ -68,7 +68,7 @@ interface TopHeaderProps {
   onOpenCallOrder: () => void;
   onToggleSidebar?: () => void;
   isSidebarOpen?: boolean;
-  currentUser?: any;
+  currentUser?: ReturnType<typeof usePosStore.getState>['currentUser'];
   /** Fast handoff: end this session and return to the login gate. */
   onSwitchUser?: () => void;
   onLogout?: () => void;

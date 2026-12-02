@@ -14,7 +14,7 @@ export const CallOrderModal: React.FC<CallOrderModalProps> = ({ isOpen, onClose 
   const [phone, setPhone] = useState('');
   const [customerName, setCustomerName] = useState('');
   const [address, setAddress] = useState('');
-  const [lookupResult, setLookupResult] = useState<any>(null);
+  const [lookupResult, setLookupResult] = useState<Awaited<ReturnType<typeof posApi.lookupCustomerPhone>> | null>(null);
   const [isSearching, setIsSearching] = useState(false);
 
   if (!isOpen) return null;
@@ -99,10 +99,10 @@ export const CallOrderModal: React.FC<CallOrderModalProps> = ({ isOpen, onClose 
                   {lookupResult.totalPastOrders} Past Orders
                 </span>
               </div>
-              {lookupResult.favoriteItems?.length > 0 && (
+              {(lookupResult.favoriteItems?.length ?? 0) > 0 && (
                 <div className="text-[11px] text-slate-300">
                   <span className="text-slate-400">Favorites: </span>
-                  {lookupResult.favoriteItems.join(', ')}
+                  {lookupResult.favoriteItems?.join(', ')}
                 </div>
               )}
             </div>

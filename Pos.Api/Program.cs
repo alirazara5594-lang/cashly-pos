@@ -17042,10 +17042,18 @@ api.MapPost("/payments/initiate", async (
             featureCode = Pos.Api.Data.FeatureCodes.OnlinePayments, upgradeRequired = true
         }, statusCode: StatusCodes.Status402PaymentRequired);
 
+    if (order.Status == OrderStatus.Cancelled)
+        return Results.Conflict(new { message = "This order was cancelled." });
     if (order.IsPaid) return Results.BadRequest(new { message = "This order is already marked paid." });
 
     var provider = gateways.Resolve(dto.Provider.ToString());
-    var amountDue = Math.Max(0, order.TotalPKR - order.AmountPaidPKR);
+    var amountDue = order.TotalPKR - order.AmountPaidPKR;
+    if (amountDue <= 0) return Results.Conflict(new { message = "This order has no amount due." });
+    if (dto.Provider is PaymentProvider.JazzCash or PaymentProvider.EasyPaisa)
+    {
+        var currency = await db.TenantSettings.Where(t => t.TenantId == order.TenantId).Select(t => t.CurrencyCode).SingleOrDefaultAsync();
+        if (currency != "PKR") return Results.BadRequest(new { message = "This wallet accepts PKR orders." });
+    }
 
     var txn = new PaymentTransaction
     {
@@ -17067,6 +17075,7 @@ api.MapPost("/payments/initiate", async (
     }
 
     var intent = await provider.CreateIntentAsync(order.Id, amountDue, order.CustomerPhone);
+    txn.ProviderTransactionId = intent.ProviderTransactionId;
     if (!intent.Success)
     {
         txn.Status = PaymentTransactionStatus.Failed;
@@ -17079,7 +17088,6 @@ api.MapPost("/payments/initiate", async (
         });
     }
 
-    txn.ProviderTransactionId = intent.ProviderTransactionId;
     await db.SaveChangesAsync();
     return Results.Ok(new
     {
@@ -17095,62 +17103,95 @@ api.MapPost("/payments/webhook/{provider}", async (
     AppDbContext db, HttpContext http,
     Pos.Api.Services.IPaymentGatewayResolver gateways,
     Pos.Api.Services.IPlatformBilling platformBilling,
-    string provider) =>
+    string provider, CancellationToken ct) =>
 {
     var gateway = gateways.Resolve(provider);
-    if (gateway == null) return Results.BadRequest(new { message = $"Unknown payment provider '{provider}'." });
+    if (gateway == null || !Enum.TryParse<PaymentProvider>(gateway.ProviderName, true, out var providerId))
+        return Results.BadRequest(new { message = "Unknown payment provider." });
 
     using var reader = new StreamReader(http.Request.Body);
-    var rawBody = await reader.ReadToEndAsync();
+    var rawBody = await reader.ReadToEndAsync(ct);
 
     if (!await gateway.VerifyWebhookSignatureAsync(rawBody, http.Request.Headers))
         return Results.BadRequest(new { message = "Webhook signature verification failed." });
 
     var confirmation = await gateway.ParseWebhookAsync(rawBody);
+    var reference = confirmation.ProviderTransactionId;
+    if (string.IsNullOrWhiteSpace(reference)) return Results.BadRequest(new { message = "The payment reference is required." });
 
-    var txn = await db.PaymentTransactions
-        .Where(t => t.ProviderTransactionId != null && t.ProviderTransactionId == confirmation.ProviderTransactionId)
-        .OrderByDescending(t => t.RequestedAt)
-        .FirstOrDefaultAsync();
-    if (txn == null) return Results.NotFound(new { message = "No matching payment transaction." });
+    var candidates = await db.PaymentTransactions.AsNoTracking()
+        .Where(t => t.Provider == providerId && t.ProviderTransactionId == reference)
+        .Select(t => new { t.Id, t.OrderId, t.SubscriptionInvoiceId }).Take(2).ToListAsync(ct);
+    if (candidates.Count == 0) return Results.NotFound(new { message = "No matching payment transaction." });
+    if (candidates.Count > 1) return Results.Conflict(new { message = "This reference matches multiple payment attempts. Reconcile it before recording payment." });
 
+    var candidate = candidates[0];
+    await using var tx = await db.Database.BeginTransactionAsync(ct);
+    await LockOrderAsync(db, candidate.SubscriptionInvoiceId ?? candidate.OrderId);
+    var txn = await db.PaymentTransactions.SingleAsync(t => t.Id == candidate.Id, ct);
+
+    if (confirmation.Success && (txn.AmountPKR <= 0 || confirmation.AmountPKR != txn.AmountPKR))
+        return Results.BadRequest(new { message = "The confirmed amount differs from the payment request." });
+    if (txn.Status is PaymentTransactionStatus.Completed or PaymentTransactionStatus.Refunded ||
+        (!confirmation.Success && txn.Status == PaymentTransactionStatus.Failed))
+        return Results.Ok(new { received = true, status = txn.Status.ToString(), needsReconciliation = txn.FailureReason != null
+            && txn.Status == PaymentTransactionStatus.Completed });
+
+    var completedAt = DateTime.UtcNow;
     txn.RawResponsePayload = rawBody.Length > 8000 ? rawBody[..8000] : rawBody;
-    txn.CompletedAt = DateTime.UtcNow;
+    txn.CompletedAt = completedAt;
     txn.Status = confirmation.Success ? PaymentTransactionStatus.Completed : PaymentTransactionStatus.Failed;
     txn.FailureReason = confirmation.Success ? null : confirmation.ErrorMessage;
-    if (confirmation.AmountPKR.HasValue) txn.AmountPKR = confirmation.AmountPKR.Value;
 
-    var order = await db.Orders.FirstOrDefaultAsync(o => o.Id == txn.OrderId);
-    if (order != null && confirmation.Success)
-    {
-        order.AmountPaidPKR = txn.AmountPKR;
-        order.IsPaid = true;
-    }
-
-    await WriteAuditAsync(db, txn.TenantId, null,
-        confirmation.Success ? "PaymentCompleted" : "PaymentFailed",
-        "PaymentTransaction", txn.Id, null,
-        $"{gateway.ProviderName} {txn.AmountPKR:0.##} PKR ref={txn.ProviderTransactionId}");
-    await db.SaveChangesAsync();
-
-    // A subscription invoice paid through the gateway takes effect here, through exactly the path
-    // a human pressing Mark Paid takes. The endpoint that started the payment never grants
-    // anything; this is the only place money turns into a plan or an add-on.
-    if (confirmation.Success && txn.SubscriptionInvoiceId != null)
+    Order? paidOrder = null;
+    if (confirmation.Success && txn.SubscriptionInvoiceId is Guid invoiceId)
     {
         var invoice = await db.SubscriptionInvoices.IgnoreQueryFilters()
-            .FirstOrDefaultAsync(i => i.Id == txn.SubscriptionInvoiceId);
-        if (invoice != null && invoice.Status != SubscriptionInvoiceStatus.Paid)
-            await platformBilling.RecordPaymentAsync(invoice.Id, Math.Max(1, txn.AmountPKR), gateway.ProviderName,
-                txn.ProviderTransactionId, DateTime.UtcNow, "Paid online", null, gateway.ProviderName);
+            .SingleOrDefaultAsync(i => i.Id == invoiceId && i.TenantId == txn.TenantId, ct);
+        // A retry can also reach an invoice that an operator has already credited by reference.
+        var alreadyRecorded = await db.SubscriptionPayments.IgnoreQueryFilters().AnyAsync(p =>
+            p.InvoiceId == invoiceId && p.TenantId == txn.TenantId && p.Reference == reference &&
+            p.Kind == "Payment" && p.VoidedAt == null && p.AmountPKR == txn.AmountPKR, ct);
+        if (!alreadyRecorded)
+        {
+            if (invoice == null || invoice.Status is SubscriptionInvoiceStatus.Paid or SubscriptionInvoiceStatus.Cancelled
+                || invoice.AmountPKR - invoice.PaidPKR < txn.AmountPKR)
+                txn.FailureReason = "Payment received after the invoice balance changed. Reconcile it with the provider.";
+            else
+                await platformBilling.RecordPaymentAsync(invoice.Id, txn.AmountPKR, gateway.ProviderName, reference,
+                    completedAt, "Paid online", null, gateway.ProviderName);
+        }
+    }
+    else if (confirmation.Success)
+    {
+        var order = await db.Orders.SingleOrDefaultAsync(o =>
+            o.Id == txn.OrderId && o.TenantId == txn.TenantId && o.BranchId == txn.BranchId, ct);
+        if (order == null || order.IsPaid || order.Status == OrderStatus.Cancelled ||
+            order.TotalPKR - order.AmountPaidPKR != txn.AmountPKR ||
+            !Enum.TryParse<PaymentMethod>(gateway.ProviderName, true, out var method))
+            txn.FailureReason = "Payment received after the order changed. Reconcile it with the provider.";
+        else
+        {
+            order.AmountPaidPKR += txn.AmountPKR;
+            order.ChangeDuePKR = 0;
+            order.IsPaid = true;
+            order.PaidAt = completedAt;
+            order.PaymentMethod = method;
+            order.JournalPending = true;
+            paidOrder = order;
+        }
     }
 
-    // An order paid through the gateway after it was rung up reaches the books here.
-    if (order != null && confirmation.Success)
-        await PostSaleJournalIfNeededAsync(db, order);
+    var needsReconciliation = confirmation.Success && txn.FailureReason != null;
+    var audit = needsReconciliation ? "PaymentNeedsReconciliation" : confirmation.Success ? "PaymentCompleted" : "PaymentFailed";
+    await WriteAuditAsync(db, txn.TenantId, null, audit, "PaymentTransaction", txn.Id, null,
+        $"{gateway.ProviderName} {txn.AmountPKR:0.##} ref={reference}");
+    await db.SaveChangesAsync(ct);
+    await tx.CommitAsync(ct);
 
-    return Results.Ok(new { received = true, status = txn.Status.ToString() });
-}).AllowAnonymous(); // payment gateways cannot present a JWT; authenticity is the signature check
+    if (paidOrder != null) await PostSaleJournalIfNeededAsync(db, paidOrder);
+    return Results.Ok(new { received = true, status = txn.Status.ToString(), needsReconciliation });
+}).WithMetadata(new Microsoft.AspNetCore.Mvc.RequestSizeLimitAttribute(65536)).AllowAnonymous();
 
 api.MapGet("/payments/{orderId:guid}/status", async (AppDbContext db, HttpContext http, Guid orderId) =>
 {
@@ -19291,7 +19332,8 @@ app.MapPost("/api/subscription/invoices/{id:guid}/pay", async (
     var invoice = await db.SubscriptionInvoices.IgnoreQueryFilters()
         .FirstOrDefaultAsync(i => i.Id == id && i.TenantId == tenantId.Value);
     if (invoice == null) return Results.NotFound(new { message = "Invoice not found." });
-    if (invoice.Status == SubscriptionInvoiceStatus.Paid)
+    var amountDue = invoice.AmountPKR - invoice.PaidPKR;
+    if (invoice.Status == SubscriptionInvoiceStatus.Cancelled || amountDue <= 0 || invoice.Status == SubscriptionInvoiceStatus.Paid)
         return Results.BadRequest(new { message = "This invoice is already paid." });
 
     var gateway = gateways.Resolve(dto.Provider.ToString());
@@ -19308,11 +19350,12 @@ app.MapPost("/api/subscription/invoices/{id:guid}/pay", async (
         SubscriptionInvoiceId = invoice.Id,
         Provider = dto.Provider,
         Status = PaymentTransactionStatus.Pending,
-        AmountPKR = invoice.AmountPKR
+        AmountPKR = amountDue
     };
     db.PaymentTransactions.Add(txn);
 
-    var intent = await gateway.CreateIntentAsync(invoice.Id, invoice.AmountPKR, customerPhone: null);
+    var intent = await gateway.CreateIntentAsync(invoice.Id, amountDue, customerPhone: null);
+    txn.ProviderTransactionId = intent.ProviderTransactionId;
     if (!intent.Success)
     {
         txn.Status = PaymentTransactionStatus.Failed;
@@ -19325,12 +19368,11 @@ app.MapPost("/api/subscription/invoices/{id:guid}/pay", async (
         });
     }
 
-    txn.ProviderTransactionId = intent.ProviderTransactionId;
     await db.SaveChangesAsync();
     return Results.Ok(new
     {
         success = true, paymentTransactionId = txn.Id, provider = gateway.ProviderName,
-        amountPKR = invoice.AmountPKR, invoiceNumber = invoice.InvoiceNumber,
+        amountPKR = amountDue, invoiceNumber = invoice.InvoiceNumber,
         redirectUrl = intent.RedirectUrl, instructions = intent.Instructions,
         providerTransactionId = intent.ProviderTransactionId
     });

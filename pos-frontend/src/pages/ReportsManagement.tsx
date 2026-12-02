@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useEffect, useRef, useCallback } from 'react';
 import { 
   BarChart3, 
   Printer, 
@@ -49,16 +49,12 @@ export const ReportsManagement: React.FC = () => {
   // The drawer is counted at the outlet's own till. Head office and an all-locations view read the
   // closings; they never count or change them.
   const canCountCash = !atHeadOffice && !allLocations;
-  // Active submodule tab
-  const [activeTab, setActiveTab] = useState<'zreport' | 'tax' | 'categories' | 'products' | 'payments' | 'multibranch' | 'cashSales' | 'cardSales' | 'cashTally'>(
-    location.state?.tab || 'zreport'
-  );
-
-  useEffect(() => {
-    if (location.state?.tab) {
-      setActiveTab(location.state.tab);
-    }
-  }, [location.state]);
+  type ReportTab = 'zreport' | 'tax' | 'categories' | 'products' | 'payments' | 'multibranch' | 'cashSales' | 'cardSales' | 'cashTally';
+  const requestedTab: unknown = location.state?.tab;
+  const defaultTab: ReportTab = requestedTab === 'cashTally' || requestedTab === 'cashSales' || requestedTab === 'cardSales'
+    || requestedTab === 'tax' || requestedTab === 'categories' || requestedTab === 'products'
+    || requestedTab === 'payments' || requestedTab === 'multibranch' ? requestedTab : 'zreport';
+  const activeTab = defaultTab;
 
   // Filtering Controls
   // An omitted date asks the server for today in the business's time zone.
@@ -74,7 +70,7 @@ export const ReportsManagement: React.FC = () => {
 
   // Cash Tally modal
   const [isCashTallyOpen, setIsCashTallyOpen] = useState(false);
-  const [cashTally, setCashTally] = useState<any>(null);
+  const [cashTally, setCashTally] = useState<Awaited<ReturnType<typeof posApi.getCashTally>> | null>(null);
   const [cashTallyLoading, setCashTallyLoading] = useState(false);
   const [showAddEntry, setShowAddEntry] = useState(false);
   const [entryType, setEntryType] = useState<'PaidOut' | 'Received'>('PaidOut');
@@ -90,8 +86,8 @@ export const ReportsManagement: React.FC = () => {
   const [productPerformance, setProductPerformance] = useState<ItemPerformanceReport[]>([]);
   const [paymentMethods, setPaymentMethods] = useState<PaymentMethodsReport | null>(null);
   const [consolidated, setConsolidated] = useState<ConsolidatedFinancialReport | null>(null);
-  const [cashSalesReport, setCashSalesReport] = useState<any>(null);
-  const [cardSalesReport, setCardSalesReport] = useState<any>(null);
+  const [cashSalesReport, setCashSalesReport] = useState<Awaited<ReturnType<typeof posApi.getCashSalesReport>> | null>(null);
+  const [cardSalesReport, setCardSalesReport] = useState<Awaited<ReturnType<typeof posApi.getCardSalesReport>> | null>(null);
   // Why the current tab is empty, if it is. Several tabs are gated by the plan (Advanced Reporting
   // and Menu Engineering), and swallowing that leaves a blank screen that reads as broken data.
   const [reportError, setReportError] = useState<string | null>(null);
@@ -99,83 +95,11 @@ export const ReportsManagement: React.FC = () => {
 
   const dailyReport = activeTab === 'cashSales' ? cashSalesReport : activeTab === 'cardSales' ? cardSalesReport : zReport;
   const usesReportDate = ['zreport', 'cashTally', 'cashSales', 'cardSales'].includes(activeTab);
-  const reportDate = selectedDate || dailyReport?.date || dailyReport?.period || '';
-
-  const latestReport = useRef(0);
-  const loadReportData = async () => {
-    const request = ++latestReport.current;
-    if (!reportLocationId) return;
-    setLoading(true);
-    setReportError(null);
-    setReportNeedsUpgrade(false);
-    try {
-      if (activeTab === 'zreport' || activeTab === 'cashTally') {
-        const data = await posApi.getZReport(reportLocationId, selectedDate || undefined);
-        if (request !== latestReport.current) return;
-        setZReport(data);
-        if (data) {
-          setActualCashCounted(data.actualCashInDrawerPKR ?? data.expectedCashInDrawerPKR);
-        }
-        // Auto-open Cash Tally modal when cashTally tab is selected
-        if (activeTab === 'cashTally' && canCountCash && data?.shiftId) {
-          setTimeout(() => {
-            if (request !== latestReport.current) return;
-            setIsCashTallyOpen(true);
-            loadCashTally(data.shiftId!);
-          }, 300);
-        }
-      } else if (activeTab === 'tax') {
-        const data = await posApi.getTaxAuditReport(reportLocationId, selectedDaysRange);
-        if (request !== latestReport.current) return;
-        setTaxAudit(data);
-        // The same days, by rate: items are taxed one by one (exempt, own rate), not a bill at a time.
-        const since = new Date();
-        since.setDate(since.getDate() - selectedDaysRange);
-        const byRate = await posApi.getTaxByRate(reportLocationId, since.toLocaleDateString('en-CA'), new Date().toLocaleDateString('en-CA')).catch(() => null);
-        if (request === latestReport.current) setTaxByRate(byRate);
-      } else if (activeTab === 'categories') {
-        const data = await posApi.getCategorySalesReport(reportLocationId, selectedDaysRange);
-        if (request !== latestReport.current) return;
-        setCategorySales(data);
-      } else if (activeTab === 'products') {
-        const data = await posApi.getItemPerformanceReport(reportLocationId, selectedDaysRange);
-        if (request !== latestReport.current) return;
-        setProductPerformance(data);
-      } else if (activeTab === 'payments') {
-        const data = await posApi.getPaymentMethodsReport(reportLocationId, selectedDaysRange);
-        if (request !== latestReport.current) return;
-        setPaymentMethods(data);
-      } else if (activeTab === 'multibranch' && selectedTenant?.id) {
-        const data = await posApi.getConsolidatedFinancials(selectedTenant.id, selectedDaysRange);
-        if (request !== latestReport.current) return;
-        setConsolidated(data);
-      } else if (activeTab === 'cashSales') {
-        const data = await posApi.getCashSalesReport(reportLocationId, selectedDate || undefined);
-        if (request !== latestReport.current) return;
-        setCashSalesReport(data);
-      } else if (activeTab === 'cardSales') {
-        const data = await posApi.getCardSalesReport(reportLocationId, selectedDate || undefined);
-        if (request !== latestReport.current) return;
-        setCardSalesReport(data);
-      }
-    } catch (err) {
-      if (request !== latestReport.current) return;
-      setReportError(getApiErrorMessage(err, 'Failed to load this report.'));
-      setReportNeedsUpgrade(isUpgradeRequired(err));
-      console.error('Failed to load reports', err);
-    } finally {
-      if (request === latestReport.current) setLoading(false);
-    }
-  };
-
-  useEffect(() => {
-    const first = window.setTimeout(loadReportData, 0);
-    return () => { window.clearTimeout(first); latestReport.current++; };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [reportLocationId, selectedTenant?.id, activeTab, selectedDate, selectedDaysRange]);
+  const reportDate = selectedDate || (activeTab === 'cashSales' ? cashSalesReport?.date
+    : activeTab === 'cardSales' ? cardSalesReport?.date : zReport?.period) || '';
 
   // Cash Tally functions
-  const loadCashTally = async (shiftId: string) => {
+  const loadCashTally = useCallback(async (shiftId: string) => {
     setCashTallyLoading(true);
     try {
       const data = await posApi.getCashTally(shiftId);
@@ -185,7 +109,86 @@ export const ReportsManagement: React.FC = () => {
     } finally {
       setCashTallyLoading(false);
     }
-  };
+  }, []);
+
+
+  const tenantId = selectedTenant?.id;
+  const latestReport = useRef({ version: 0 });
+  const loadReportData = useCallback(async () => {
+    const request = ++latestReport.current.version;
+    if (!reportLocationId) return;
+    setLoading(true);
+    setReportError(null);
+    setReportNeedsUpgrade(false);
+    try {
+      if (activeTab === 'zreport' || activeTab === 'cashTally') {
+        const data = await posApi.getZReport(reportLocationId, selectedDate || undefined);
+        if (request !== latestReport.current.version) return;
+        setZReport(data);
+        if (data) {
+          setActualCashCounted(data.actualCashInDrawerPKR ?? data.expectedCashInDrawerPKR);
+        }
+        // Auto-open Cash Tally modal when cashTally tab is selected
+        if (activeTab === 'cashTally' && canCountCash && data?.shiftId) {
+          setTimeout(() => {
+            if (request !== latestReport.current.version) return;
+            setIsCashTallyOpen(true);
+            loadCashTally(data.shiftId!);
+          }, 300);
+        }
+      } else if (activeTab === 'tax') {
+        const data = await posApi.getTaxAuditReport(reportLocationId, selectedDaysRange);
+        if (request !== latestReport.current.version) return;
+        setTaxAudit(data);
+        // The same days, by rate: items are taxed one by one (exempt, own rate), not a bill at a time.
+        const since = new Date();
+        since.setDate(since.getDate() - selectedDaysRange);
+        const byRate = await posApi.getTaxByRate(reportLocationId, since.toLocaleDateString('en-CA'), new Date().toLocaleDateString('en-CA')).catch(() => null);
+        if (request === latestReport.current.version) setTaxByRate(byRate);
+      } else if (activeTab === 'categories') {
+        const data = await posApi.getCategorySalesReport(reportLocationId, selectedDaysRange);
+        if (request !== latestReport.current.version) return;
+        setCategorySales(data);
+      } else if (activeTab === 'products') {
+        const data = await posApi.getItemPerformanceReport(reportLocationId, selectedDaysRange);
+        if (request !== latestReport.current.version) return;
+        setProductPerformance(data);
+      } else if (activeTab === 'payments') {
+        const data = await posApi.getPaymentMethodsReport(reportLocationId, selectedDaysRange);
+        if (request !== latestReport.current.version) return;
+        setPaymentMethods(data);
+      } else if (activeTab === 'multibranch' && tenantId) {
+        const data = await posApi.getConsolidatedFinancials(tenantId, selectedDaysRange);
+        if (request !== latestReport.current.version) return;
+        setConsolidated(data);
+      } else if (activeTab === 'cashSales') {
+        const data = await posApi.getCashSalesReport(reportLocationId, selectedDate || undefined);
+        if (request !== latestReport.current.version) return;
+        setCashSalesReport(data);
+      } else if (activeTab === 'cardSales') {
+        const data = await posApi.getCardSalesReport(reportLocationId, selectedDate || undefined);
+        if (request !== latestReport.current.version) return;
+        setCardSalesReport(data);
+      }
+    } catch (err) {
+      if (request !== latestReport.current.version) return;
+      setReportError(getApiErrorMessage(err, 'Failed to load this report.'));
+      setReportNeedsUpgrade(isUpgradeRequired(err));
+      console.error('Failed to load reports', err);
+    } finally {
+      if (request === latestReport.current.version) setLoading(false);
+    }
+  }, [activeTab, canCountCash, loadCashTally, reportLocationId, selectedDate, selectedDaysRange, tenantId]);
+
+  useEffect(() => {
+    const requests = latestReport.current;
+    const first = window.setTimeout(loadReportData, 0);
+    return () => {
+      window.clearTimeout(first);
+      requests.version++;
+    };
+  }, [loadReportData]);
+
 
   const handleAddCashEntry = async () => {
     if (!cashTally || !entryAmount || !entryDesc) return;
@@ -767,7 +770,10 @@ export const ReportsManagement: React.FC = () => {
                       {/* Tax Filter */}
                       <select
                         value={taxFilterRate}
-                        onChange={(e) => setTaxFilterRate(e.target.value as any)}
+                        onChange={(e) => {
+                        const value = e.target.value;
+                        setTaxFilterRate(value === 'cash' || value === 'card' ? value : 'all');
+                      }}
                         className="bg-slate-50 border border-slate-200 rounded-xl px-3 py-1.5 text-xs font-semibold text-slate-900 focus:border-teal-500 focus:ring-2 focus:ring-teal-500/20 focus:outline-none"
                       >
                         <option value="all">All Tax Rates</option>
@@ -1111,7 +1117,7 @@ export const ReportsManagement: React.FC = () => {
                         </tr>
                       </thead>
                       <tbody className="divide-y divide-slate-100">
-                        {cashSalesReport.orders.map((o: any) => (
+                        {cashSalesReport.orders.map(o => (
                           <tr key={o.id} className="hover:bg-slate-50 transition">
                             <td className="p-3 font-mono font-bold text-slate-900">{o.orderNumber}</td>
                             <td className="p-3 text-slate-700">{o.tableNumber || '—'}</td>
@@ -1167,7 +1173,7 @@ export const ReportsManagement: React.FC = () => {
                 {/* Breakdown by Payment Method */}
                 {cardSalesReport.byMethod.length > 0 && (
                   <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
-                    {cardSalesReport.byMethod.map((m: any) => (
+                    {cardSalesReport.byMethod.map(m => (
                       <div key={m.method} className="p-4 rounded-xl bg-white border border-slate-200">
                         <div className="text-[10px] text-slate-500 uppercase font-semibold">{m.method}</div>
                         <div className="text-sm font-bold text-blue-600 mt-0.5">{m.total.toLocaleString()}</div>
@@ -1198,7 +1204,7 @@ export const ReportsManagement: React.FC = () => {
                         </tr>
                       </thead>
                       <tbody className="divide-y divide-slate-100">
-                        {cardSalesReport.orders.map((o: any) => (
+                        {cardSalesReport.orders.map(o => (
                           <tr key={o.id} className="hover:bg-slate-50 transition">
                             <td className="p-3 font-mono font-bold text-slate-900">{o.orderNumber}</td>
                             <td className="p-3">
@@ -1580,7 +1586,7 @@ export const ReportsManagement: React.FC = () => {
                       </div>
                     ) : (
                       <div className="space-y-1.5 max-h-40 overflow-y-auto">
-                        {cashTally.entries.map((e: any) => (
+                        {cashTally.entries.map(e => (
                           <div key={e.id} className="flex items-center justify-between p-2.5 rounded-lg bg-slate-50 border border-slate-200">
                             <div className="flex items-center gap-2">
                               <span className={`px-2 py-0.5 rounded text-[9px] font-bold ${

@@ -9,7 +9,7 @@ import {
   Trash2,
   X
 } from 'lucide-react';
-import { posApi } from '../services/api';
+import { getApiErrorMessage, posApi } from '../services/api';
 
 interface Alert {
   id: string;
@@ -56,6 +56,7 @@ export const AlertsBell: React.FC = () => {
   const [alerts, setAlerts] = useState<Alert[]>([]);
   const [open, setOpen] = useState(false);
   const [loading, setLoading] = useState(false);
+  const [actionError, setActionError] = useState('');
   const ref = useRef<HTMLDivElement>(null);
 
   const fetchAlerts = useCallback(async () => {
@@ -80,9 +81,9 @@ export const AlertsBell: React.FC = () => {
   }, [fetchAlerts]);
 
   useEffect(() => {
-    generateAndFetch();
-    const interval = setInterval(fetchAlerts, 30000);
-    return () => clearInterval(interval);
+    const initial = window.setTimeout(generateAndFetch, 0);
+    const interval = window.setInterval(fetchAlerts, 30000);
+    return () => { window.clearTimeout(initial); window.clearInterval(interval); };
   }, [generateAndFetch, fetchAlerts]);
 
   useEffect(() => {
@@ -99,40 +100,56 @@ export const AlertsBell: React.FC = () => {
   const visibleAlerts = alerts.filter((a) => !a.isDismissed).slice(0, 20);
 
   const handleMarkRead = async (id: string) => {
+    setActionError('');
     try {
       await posApi.markAlertRead(id);
       setAlerts((prev) =>
         prev.map((a) => (a.id === id ? { ...a, isRead: true } : a))
       );
-    } catch {}
+    } catch (error) {
+      setActionError(getApiErrorMessage(error, 'Could not mark the alert as read.'));
+      void fetchAlerts();
+    }
   };
 
   const handleDismiss = async (id: string) => {
+    setActionError('');
     try {
       await posApi.dismissAlert(id);
       setAlerts((prev) =>
         prev.map((a) => (a.id === id ? { ...a, isDismissed: true } : a))
       );
-    } catch {}
+    } catch (error) {
+      setActionError(getApiErrorMessage(error, 'Could not dismiss the alert.'));
+      void fetchAlerts();
+    }
   };
 
   const handleMarkAllRead = async () => {
+    setActionError('');
     try {
       const unread = alerts.filter((a) => !a.isRead && !a.isDismissed);
       await Promise.all(unread.map((a) => posApi.markAlertRead(a.id)));
       setAlerts((prev) =>
         prev.map((a) => (!a.isDismissed ? { ...a, isRead: true } : a))
       );
-    } catch {}
+    } catch (error) {
+      setActionError(getApiErrorMessage(error, 'Could not mark every alert as read.'));
+      void fetchAlerts();
+    }
   };
 
   const handleDismissAll = async () => {
+    setActionError('');
     try {
       await posApi.dismissAllAlerts();
       setAlerts((prev) =>
         prev.map((a) => (!a.isDismissed ? { ...a, isDismissed: true } : a))
       );
-    } catch {}
+    } catch (error) {
+      setActionError(getApiErrorMessage(error, 'Could not dismiss all alerts.'));
+      void fetchAlerts();
+    }
   };
 
   return (
@@ -170,6 +187,7 @@ export const AlertsBell: React.FC = () => {
             </button>
           </div>
 
+          {actionError && <p role="alert" className="px-3 py-2 text-xs text-rose-700">{actionError}</p>}
           {visibleAlerts.length > 0 && (
             <div className="flex items-center gap-2 px-4 py-2 border-b border-slate-100">
               <button

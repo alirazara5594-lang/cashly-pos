@@ -30,6 +30,12 @@ export const AccountStatusBanner: React.FC<AccountStatusBannerProps> = ({ packag
   const runsIt = runsBusiness(currentUser?.role);
   const hasPackage = !!packageInfo;
   const [parts, setParts] = useState<SubscriptionPartRow[]>([]);
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    const timer = window.setInterval(() => setNow(Date.now()), 60_000);
+    return () => window.clearInterval(timer);
+  }, []);
+
   useEffect(() => {
     if (!runsIt || !hasPackage) return;
     let cancelled = false;
@@ -105,7 +111,7 @@ export const AccountStatusBanner: React.FC<AccountStatusBannerProps> = ({ packag
 
   // 3. Trial running out. Only worth saying in the last week — earlier than that it is noise.
   if (packageInfo.status === 'Trial' && packageInfo.trialEndsAt) {
-    const daysLeft = Math.ceil((new Date(packageInfo.trialEndsAt).getTime() - Date.now()) / 86_400_000);
+    const daysLeft = Math.ceil((new Date(packageInfo.trialEndsAt).getTime() - now) / 86_400_000);
     if (daysLeft <= 7) {
       return (
         <Banner tone="teal" icon={<CreditCard className="w-4 h-4" />}>

@@ -440,6 +440,51 @@ export function registerBillingHandler(handler: (status: string, message: string
   onBillingRestricted = handler;
 }
 
+interface DailySalesRow {
+  id: string;
+  orderNumber: string;
+  cashierName?: string | null;
+  tableNumber?: string | null;
+  branchName?: string | null;
+  totalPKR: number;
+  amountPaidPKR: number;
+  createdAt: string;
+  paidAt?: string | null;
+}
+
+interface DailySalesReport<Row> {
+  date: string;
+  timeZoneId?: string;
+  orderCount: number;
+  orders: Row[];
+}
+
+interface DailyCashSales extends DailySalesReport<DailySalesRow & { changeDuePKR: number }> {
+  totalCashSalesPKR: number;
+}
+
+interface DailyCardSales extends DailySalesReport<DailySalesRow & { paymentMethod: string }> {
+  totalCardSalesPKR: number;
+  byMethod: { method: string; count: number; total: number }[];
+}
+
+interface CashTally {
+  shiftId: string;
+  openingFloat: number;
+  cashSales: number;
+  cashReceived: number;
+  cashPaidOut: number;
+  expectedCash: number;
+  entries: {
+    id: string;
+    entryType: 'PaidOut' | 'Received';
+    description: string;
+    recipientOrSource?: string | null;
+    createdAt: string;
+    amountPKR: number;
+  }[];
+}
+
 export const posApi = {
   // Auth — the way Toast does it: PIN only on a paired till, email + password in the back office,
   // and restaurant + username + PIN as the fallback for staff with no email.
@@ -1056,7 +1101,7 @@ export const posApi = {
 
   // Stock Requests (Branch Manager -> Owner/Vendor/HQ)
   getStockRequests: async (branchId?: string, status?: string) => {
-    const params: any = {};
+    const params: Record<string, string | number | boolean> = {};
     if (branchId) params.branchId = branchId;
     if (status) params.status = status;
     const res = await api.get('/api/stock-requests', { params });
@@ -1089,7 +1134,7 @@ export const posApi = {
   },
 
   // Offline Batch Sync
-  syncOfflineBatch: async (orders: any[]) => {
+  syncOfflineBatch: async (orders: CreateOrderPayload[]) => {
     const res = await api.post('/api/sync/offline-batch', orders);
     return res.data;
   },
@@ -1128,17 +1173,17 @@ export const posApi = {
     return res.data;
   },
   getCashTally: async (shiftId: string) => {
-    const res = await api.get(`/api/cash-shifts/${shiftId}/tally`);
+    const res = await api.get<CashTally>(`/api/cash-shifts/${shiftId}/tally`);
     return res.data;
   },
 
   // Reports - Cash & Card Sales
   getCashSalesReport: async (branchId: string, date?: string) => {
-    const res = await api.get('/api/reports/cash-sales', { params: { ...reportLocation(branchId), date } });
+    const res = await api.get<DailyCashSales>('/api/reports/cash-sales', { params: { ...reportLocation(branchId), date } });
     return res.data;
   },
   getCardSalesReport: async (branchId: string, date?: string) => {
-    const res = await api.get('/api/reports/card-sales', { params: { ...reportLocation(branchId), date } });
+    const res = await api.get<DailyCardSales>('/api/reports/card-sales', { params: { ...reportLocation(branchId), date } });
     return res.data;
   },
 

@@ -16,7 +16,7 @@ export interface OfflineOrder {
 
 export interface OfflineSetting {
   key: string;
-  value: any;
+  value: unknown;
 }
 
 export class CashlyOfflineDatabase extends Dexie {
@@ -60,7 +60,7 @@ export async function cacheCatalog(tenantId: string, branchId: string, apiServer
 }
 
 export async function getCachedCatalog(tenantId: string, branchId: string, apiServer: string): Promise<CachedCatalog | undefined> {
-  return getSetting(catalogKey(tenantId, branchId, apiServer));
+  return getSetting<CachedCatalog>(catalogKey(tenantId, branchId, apiServer));
 }
 
 export async function queueOfflineSale(sale: OfflineOrder) {
@@ -96,12 +96,12 @@ export async function getCachedUsers(tenantId: string) {
 }
 
 // Helper: Save a setting
-export async function saveSetting(key: string, value: any) {
+export async function saveSetting(key: string, value: unknown) {
   await offlineDb.settings.put({ key, value });
 }
 
 // Helper: Get a setting
-export async function getSetting(key: string): Promise<any> {
+export async function getSetting<T>(key: string): Promise<T | undefined> {
   const row = await offlineDb.settings.get(key);
-  return row?.value;
+  return row?.value as T | undefined;
 }

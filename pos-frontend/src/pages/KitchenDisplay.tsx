@@ -1,13 +1,18 @@
 import React, { useState, useEffect } from 'react';
 import { ChefHat, Clock, CheckCircle2, RefreshCw, Flame, Coffee, Utensils, Wheat } from 'lucide-react';
-import { posApi } from '../services/api';
+import { getApiErrorMessage, posApi } from '../services/api';
 import { usePosStore } from '../store/posStore';
 import type { KitchenTicket } from '../types';
 
 export const KitchenDisplay: React.FC = () => {
   const { selectedBranch } = usePosStore();
-  const [tickets, setTickets] = useState<KitchenTicket[]>([]);
+  const branchId = selectedBranch?.id;
+  const [ticketPage, setTicketPage] = useState<{ scope: string; rows: KitchenTicket[] }>({ scope: '', rows: [] });
+  const [refresh, setRefresh] = useState(0);
+  const [updateError, setUpdateError] = useState('');
   const [selectedStation, setSelectedStation] = useState<string>('all');
+  const scope = (branchId ?? '') + ':' + selectedStation;
+  const tickets = ticketPage.scope === scope ? ticketPage.rows : [];
   // Ticking clock so the elapsed badges keep counting up between polls, without
   // reading Date.now() during render.
   const [now, setNow] = useState(() => Date.now());
@@ -18,31 +23,32 @@ export const KitchenDisplay: React.FC = () => {
   }, []);
 
 
-  const fetchTickets = async () => {
-    if (!selectedBranch?.id) return;
-    try {
-      const data = await posApi.getKitchenTickets(
-        selectedBranch.id, 
-        selectedStation === 'all' ? undefined : selectedStation
-      );
-      setTickets(data);
-    } catch (err) {
-      console.error('Failed to load kitchen tickets:', err);
-    }
-  };
-
   useEffect(() => {
-    fetchTickets();
-    const interval = setInterval(fetchTickets, 5000); // Polling every 5s for live KDS
-    return () => clearInterval(interval);
-  }, [selectedBranch?.id, selectedStation]);
+    if (!branchId) return;
+    let active = true;
+    let latest = 0;
+    const load = async () => {
+      const request = ++latest;
+      try {
+        const rows = await posApi.getKitchenTickets(branchId, selectedStation === 'all' ? undefined : selectedStation);
+        if (active && request === latest) setTicketPage({ scope, rows });
+      } catch (error) {
+        if (active && request === latest) console.error('Failed to load kitchen tickets:', error);
+      }
+    };
+    void load();
+    const timer = window.setInterval(load, 5000);
+    return () => { active = false; window.clearInterval(timer); };
+  }, [branchId, refresh, scope, selectedStation]);
 
   const handleUpdateStatus = async (ticketId: string, status: string) => {
+    setUpdateError('');
     try {
       await posApi.updateTicketStatus(ticketId, status);
-      fetchTickets();
-    } catch (err) {
-      console.error(err);
+    } catch (error) {
+      setUpdateError(getApiErrorMessage(error, 'Could not update the kitchen ticket.'));
+    } finally {
+      setRefresh(n => n + 1);
     }
   };
 
@@ -80,6 +86,7 @@ export const KitchenDisplay: React.FC = () => {
 
   return (
     <div className="flex-1 flex flex-col h-[calc(100vh-53px)] overflow-hidden bg-slate-50 text-slate-900 p-4">
+      {updateError && <p role="alert" className="m-3 rounded-lg bg-rose-50 p-3 text-sm text-rose-800">{updateError}</p>}
       {/* Top Bar: Station Tabs & Auto-refresh indicator */}
       <div className="flex flex-wrap items-center justify-between gap-3 mb-4 pb-3 border-b border-slate-200">
         <div className="flex items-center gap-3">
@@ -122,7 +129,7 @@ export const KitchenDisplay: React.FC = () => {
           ))}
 
           <button
-            onClick={fetchTickets}
+            onClick={() => setRefresh(n => n + 1)}
             className="p-2 rounded-xl bg-white border border-slate-200 text-slate-500 hover:text-slate-900"
             title="Refresh KDS"
           >

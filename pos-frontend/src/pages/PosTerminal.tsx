@@ -1,3 +1,4 @@
+import type { DiningTable, ProductModifier } from '../types';
 import React, { useState, useEffect, useRef } from 'react';
 import { Link } from 'react-router-dom';
 import {
@@ -172,7 +173,7 @@ export const PosTerminal: React.FC = () => {
   const [selectedCategoryId, setSelectedCategoryId] = useState<string>('all');
   const [searchTerm, setSearchTerm] = useState('');
   const [barcodeInput, setBarcodeInput] = useState('');
-  const [tables, setTables] = useState<any[]>([]);
+  const [tables, setTables] = useState<DiningTable[]>([]);
 
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [cashTendered, setCashTendered] = useState<number>(0);
@@ -182,7 +183,7 @@ export const PosTerminal: React.FC = () => {
   const [showParkedModal, setShowParkedModal] = useState(false);
 
   const [activeProductForModifier, setActiveProductForModifier] = useState<Product | null>(null);
-  const [selectedModifiers, setSelectedModifiers] = useState<any[]>([]);
+  const [selectedModifiers, setSelectedModifiers] = useState<ProductModifier[]>([]);
   const [itemNote, setItemNote] = useState('');
 
   const barcodeInputRef = useRef<HTMLInputElement>(null);
@@ -223,7 +224,7 @@ export const PosTerminal: React.FC = () => {
       setExpiryScope(scope);
     };
     const load = async () => {
-      const cached = await getSetting(cacheKey).catch(() => undefined) as ExpirySummary[] | undefined;
+      const cached = await getSetting<ExpirySummary[]>(cacheKey).catch(() => undefined);
       if (cached && !isOnline) apply(cached);
       if (!isOnline) return;
       try {

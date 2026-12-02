@@ -159,21 +159,15 @@ function MainLayoutInner() {
    * leaves the device on its cached verdict and it carries on selling.
    */
   useEffect(() => {
-    if (!isActivated()) {
-      setDeviceStatus(null);
-      return;
-    }
-    if (!isOnline) return;
-
     let cancelled = false;
     const beat = async () => {
-      const status = await heartbeat();
-      if (!cancelled) setDeviceStatus(status);
+      const status = isActivated() ? (isOnline ? await heartbeat() : undefined) : null;
+      if (!cancelled && status !== undefined) setDeviceStatus(status);
     };
 
-    beat();
-    const timer = setInterval(beat, 60 * 60 * 1000);
-    return () => { cancelled = true; clearInterval(timer); };
+    const first = window.setTimeout(beat, 0);
+    const timer = window.setInterval(beat, 60 * 60 * 1000);
+    return () => { cancelled = true; window.clearTimeout(first); window.clearInterval(timer); };
   }, [isAuthenticated, isOnline]);
 
   // Refresh module permissions whenever a session becomes active (e.g. after a
@@ -196,7 +190,7 @@ function MainLayoutInner() {
     const cacheKey = `tenant:${getApiServer()}:${tenantId}`;
     let cancelled = false;
     const loadTenantData = async () => {
-      const cached = (await getSetting(cacheKey).catch(() => null) as Tenant | null)
+      const cached = (await getSetting<Tenant>(cacheKey).catch(() => null))
         ?? await offlineDb.tenants.get(tenantId).catch(() => undefined);
       if (cancelled) return;
       if (cached && usePosStore.getState().selectedTenant?.id !== tenantId) setTenants([cached]);

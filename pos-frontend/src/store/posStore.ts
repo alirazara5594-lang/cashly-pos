@@ -149,9 +149,9 @@ function readStoredJson<T>(key: string, fallback: T, storage: Pick<Storage, 'get
 }
 
 function readStoredUser(): CurrentUser | null {
-  const raw = readStoredJson<any>(AUTH_USER_STORAGE_KEY, null, authStorage);
+  const raw = readStoredJson<CurrentUser | null>(AUTH_USER_STORAGE_KEY, null, authStorage);
   if (!raw || !raw.id) return null;
-  return { ...raw, role: normalizeRole(raw.role) ?? 'Cashier' } as CurrentUser;
+  return { ...raw, role: normalizeRole(raw.role) ?? 'Cashier' };
 }
 
 /** The branch picked on the login screen, remembered on this device. */
@@ -489,7 +489,7 @@ export const usePosStore = create<PosState>((set, get) => ({
     const apply = (info: MyPackageInfo) => {
       if (get().currentUser === currentUser) set({ packageFeatures: info.features, packageInfo: info });
     };
-    const cached = await getSetting(cacheKey).catch(() => null) as MyPackageInfo | null;
+    const cached = await getSetting<MyPackageInfo>(cacheKey).catch(() => null);
     if (cached) apply(cached);
     if (token === OFFLINE_SESSION_TOKEN || !isOnline) return;
     try {
@@ -555,7 +555,7 @@ export const usePosStore = create<PosState>((set, get) => ({
     const apply = (tax: BranchTax) => {
       if (get().selectedBranch?.id === branchId) set({ branchTax: tax, taxMode: tax.pricesIncludeTax ? 'Inclusive' : 'Exclusive' });
     };
-    const cached = await getSetting(cacheKey).catch(() => null) as BranchTax | null;
+    const cached = await getSetting<BranchTax>(cacheKey).catch(() => null);
     if (cached) apply(cached);
     if (!get().isOnline || get().token === OFFLINE_SESSION_TOKEN) return;
     try {
@@ -573,7 +573,7 @@ export const usePosStore = create<PosState>((set, get) => ({
     const apply = (settings: TenantSettings) => {
       if (get().selectedTenant?.id === selectedTenant.id) set({ tenantSettings: settings });
     };
-    const cached = await getSetting(cacheKey).catch(() => null);
+    const cached = await getSetting<TenantSettings>(cacheKey).catch(() => null);
     if (cached) apply(cached);
     if (!get().isOnline || get().token === OFFLINE_SESSION_TOKEN) return;
     try {
